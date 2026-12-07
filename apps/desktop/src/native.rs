@@ -208,6 +208,37 @@ pub fn borderless_edit(
     dpi: f32,
     size_dip: f32,
 ) -> HWND {
+    if multiline {
+        return borderless_multiline_edit(parent, text, id, r, true, dpi, size_dip);
+    }
+    borderless_edit_impl(parent, text, id, r, false, false, dpi, size_dip)
+}
+
+/// A wrapping native edit with optional vertical scrolling chrome. Short,
+/// autosizing inputs use `vscroll = false` instead of a permanent scrollbar.
+pub fn borderless_multiline_edit(
+    parent: HWND,
+    text: &str,
+    id: u32,
+    r: (i32, i32, i32, i32),
+    vscroll: bool,
+    dpi: f32,
+    size_dip: f32,
+) -> HWND {
+    borderless_edit_impl(parent, text, id, r, true, vscroll, dpi, size_dip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn borderless_edit_impl(
+    parent: HWND,
+    text: &str,
+    id: u32,
+    r: (i32, i32, i32, i32),
+    multiline: bool,
+    vscroll: bool,
+    dpi: f32,
+    size_dip: f32,
+) -> HWND {
     let edit_style = if multiline {
         ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
     } else {
@@ -219,11 +250,7 @@ pub fn borderless_edit(
         text,
         WS_TABSTOP
             | WINDOW_STYLE(edit_style as u32)
-            | if multiline {
-                WS_VSCROLL
-            } else {
-                WINDOW_STYLE(0)
-            },
+            | if vscroll { WS_VSCROLL } else { WINDOW_STYLE(0) },
         id,
         r,
         dpi,
@@ -242,6 +269,58 @@ pub fn borderless_edit(
         SendMessageW(hwnd, EM_SETMARGINS, Some(WPARAM(3)), Some(LPARAM(0)));
     }
     hwnd
+}
+
+/// Measure the native EDIT's wrapped lines with its actual GDI font metrics.
+pub fn measure_edit_content_height(hwnd: HWND, dpi: f32) -> f32 {
+    if hwnd.is_invalid() {
+        return 0.0;
+    }
+    let scale = if dpi.is_finite() && dpi > 0.0 {
+        dpi
+    } else {
+        1.0
+    };
+    unsafe {
+        let lines = (SendMessageW(hwnd, EM_GETLINECOUNT, None, None).0 as i32).max(1);
+        let mut line_height = 18.0;
+        let dc = GetDC(Some(hwnd));
+        if !dc.is_invalid() {
+            let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
+            let previous = if font.is_invalid() {
+                HGDIOBJ::default()
+            } else {
+                SelectObject(dc, font.into())
+            };
+            let mut metrics = TEXTMETRICW::default();
+            if GetTextMetricsW(dc, &mut metrics).as_bool() {
+                line_height = ((metrics.tmHeight + metrics.tmExternalLeading).max(1) as f32
+                    / scale)
+                    .max(14.0);
+            }
+            if !previous.is_invalid() {
+                SelectObject(dc, previous);
+            }
+            ReleaseDC(Some(hwnd), dc);
+        }
+        (lines as f32 * line_height).ceil() + 2.0
+    }
+}
+
+/// Restore the first line after an autosizing EDIT has enough room for its text.
+pub fn sync_edit_scroll_top(hwnd: HWND) {
+    unsafe {
+        let first = SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, None, None).0;
+        if first > 0 {
+            SendMessageW(hwnd, EM_LINESCROLL, Some(WPARAM(0)), Some(LPARAM(-first)));
+        }
+    }
+}
+
+pub fn set_edit_vscroll(hwnd: HWND, visible: bool) {
+    unsafe {
+        let _ = ShowScrollBar(hwnd, SB_VERT, visible);
+    }
 }
 
 pub fn set_edit_cue(hwnd: HWND, cue: &str) {

@@ -37,12 +37,18 @@ impl TrayIcon {
     /// Explorer destroys tray registrations on restart; call after TaskbarCreated.
     pub fn readd(&mut self) -> HostResult<()> {
         unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() {
-                return Err("无法注册 Windows 托盘图标".into());
+            for attempt in 0..3 {
+                if Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() {
+                    break;
+                }
+                if attempt == 2 {
+                    return Err(crate::last_error("无法注册 Windows 托盘图标"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
             self.data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             if !Shell_NotifyIconW(NIM_SETVERSION, &self.data).as_bool() {
-                return Err("无法设置 Windows 托盘事件版本".into());
+                return Err(crate::last_error("无法设置 Windows 托盘事件版本"));
             }
         }
         Ok(())

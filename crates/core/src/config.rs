@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -51,6 +52,9 @@ pub struct AppConfig {
     pub week_starts_monday: bool,
     pub show_lunar: bool,
     pub show_solar_terms: bool,
+    pub memo_width: Option<f32>,
+    pub memo_height: Option<f32>,
+    pub schedule: WorkScheduleConfig,
     pub color_labels: Vec<String>,
     pub wallpaper: WallpaperConfig,
 }
@@ -66,6 +70,9 @@ impl Default for AppConfig {
             week_starts_monday: true,
             show_lunar: true,
             show_solar_terms: true,
+            memo_width: None,
+            memo_height: None,
+            schedule: WorkScheduleConfig::default(),
             color_labels: [
                 "重要",
                 "截止日",
@@ -81,6 +88,57 @@ impl Default for AppConfig {
             .collect(),
             wallpaper: WallpaperConfig::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkScheduleMode {
+    #[default]
+    DoubleWeekend,
+    SingleSunday,
+    BigSmallWeek,
+    CustomMonthly,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkScheduleConfig {
+    pub mode: WorkScheduleMode,
+    /// ISO weekday: Monday is 1, Sunday is 7.
+    pub rest_weekday: u8,
+    pub alt_weekday: u8,
+    /// Any date in the anchor week; weeks always start on Monday.
+    pub anchor_date: String,
+    pub anchor_is_off: bool,
+}
+
+impl Default for WorkScheduleConfig {
+    fn default() -> Self {
+        Self {
+            mode: WorkScheduleMode::DoubleWeekend,
+            rest_weekday: 7,
+            alt_weekday: 6,
+            anchor_date: "2026-01-03".into(),
+            anchor_is_off: true,
+        }
+    }
+}
+
+impl WorkScheduleConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=7).contains(&self.rest_weekday)
+            || !(1..=7).contains(&self.alt_weekday)
+            || self.rest_weekday == self.alt_weekday
+        {
+            bail!("排班星期需要为 1 到 7，固定休息日与交替日不能相同");
+        }
+        let anchor =
+            NaiveDate::parse_from_str(&self.anchor_date, "%Y-%m-%d").context("排班基准日期无效")?;
+        if anchor.to_string() != self.anchor_date {
+            bail!("排班基准日期需要为 YYYY-MM-DD 格式");
+        }
+        Ok(())
     }
 }
 
@@ -154,6 +212,16 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self
+            .memo_width
+            .is_some_and(|width| !width.is_finite() || !(240.0..=900.0).contains(&width))
+            || self
+                .memo_height
+                .is_some_and(|height| !height.is_finite() || !(260.0..=960.0).contains(&height))
+        {
+            bail!("备忘面板宽度需要为 240 到 900，高度需要为 260 到 960");
+        }
+        self.schedule.validate()?;
         if self.color_labels.len() != 8
             || self
                 .color_labels
@@ -230,6 +298,9 @@ mod tests {
         let config = AppConfig::default();
         assert!(config.auto_start);
         assert_eq!(config.left_ratio, 0.68);
+        assert_eq!(config.memo_width, None);
+        assert_eq!(config.memo_height, None);
+        assert_eq!(config.schedule, WorkScheduleConfig::default());
         assert!(config.validate().is_ok());
         assert_eq!(toml::from_str::<AppConfig>("").unwrap(), config);
     }
@@ -261,6 +332,92 @@ mod tests {
                 ..AppConfig::default()
             };
             assert_eq!(config.validate().is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn memo_size_defaults_roundtrip_and_validation() {
+        let legacy: AppConfig = toml::from_str("show_lunar = false").unwrap();
+        assert_eq!(legacy.memo_width, None);
+        assert_eq!(legacy.memo_height, None);
+        assert_eq!(legacy.schedule.mode, WorkScheduleMode::DoubleWeekend);
+        for (width, height) in [(240.0, 260.0), (900.0, 960.0), (340.0, 390.0)] {
+            let config = AppConfig {
+                memo_width: Some(width),
+                memo_height: Some(height),
+                ..AppConfig::default()
+            };
+            assert!(config.validate().is_ok());
+            let restored: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored, config);
+        }
+        for width in [239.0, 901.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                AppConfig {
+                    memo_width: Some(width),
+                    ..AppConfig::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for height in [259.0, 961.0, f32::NAN, f32::NEG_INFINITY] {
+            assert!(
+                AppConfig {
+                    memo_height: Some(height),
+                    ..AppConfig::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn work_schedule_defaults_and_invalid_settings() {
+        let default = WorkScheduleConfig::default();
+        assert_eq!((default.rest_weekday, default.alt_weekday), (7, 6));
+        assert_eq!(default.anchor_date, "2026-01-03");
+        assert!(default.anchor_is_off);
+        for mode in [
+            WorkScheduleMode::DoubleWeekend,
+            WorkScheduleMode::SingleSunday,
+            WorkScheduleMode::BigSmallWeek,
+            WorkScheduleMode::CustomMonthly,
+        ] {
+            let config = AppConfig {
+                schedule: WorkScheduleConfig {
+                    mode,
+                    ..default.clone()
+                },
+                ..AppConfig::default()
+            };
+            assert!(config.validate().is_ok());
+            assert_eq!(
+                toml::from_str::<AppConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+                config
+            );
+        }
+        for (rest, alternate) in [(0, 6), (8, 6), (7, 0), (7, 8), (6, 6)] {
+            assert!(
+                WorkScheduleConfig {
+                    rest_weekday: rest,
+                    alt_weekday: alternate,
+                    ..default.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for anchor in ["2026-02-30", "2026-1-3", "not a date"] {
+            assert!(
+                WorkScheduleConfig {
+                    anchor_date: anchor.into(),
+                    ..default.clone()
+                }
+                .validate()
+                .is_err()
+            );
         }
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 use windows::Win32::UI::{
     Controls::{EM_SETLIMITTEXT, EM_SETSEL},
     HiDpi::GetDpiForWindow,
@@ -16,6 +16,9 @@ const CONTENT_TOP: f32 = 112.0;
 const LABEL_EDIT: u32 = 6000;
 const RENAME_EDIT: u32 = 6020;
 const NEW_NAME_EDIT: u32 = 6021;
+const BATCH_CONTENT_EDIT: u32 = 6030;
+const BATCH_START_EDIT: u32 = 6031;
+const BATCH_END_EDIT: u32 = 6032;
 const EDIT_COMMIT: u32 = 0x10000;
 const EDIT_CANCEL: u32 = 0x10001;
 
@@ -61,6 +64,25 @@ pub(super) enum SettingsAction {
     ToggleTerms,
     ToggleWeekStart,
     SyncHolidays,
+    ScheduleMode(u32),
+    ScheduleRestWeekday(u8),
+    ScheduleAltWeekday(u8),
+    ScheduleAnchor(bool),
+    ScheduleMonth(i32),
+    ScheduleOverride(NaiveDate),
+    ClearScheduleMonth,
+    NewBatchRule,
+    EditBatchRule(i64),
+    BatchKind(u32),
+    BatchMonth(i32),
+    BatchDate(NaiveDate),
+    BatchWeekday(u8),
+    BatchMonthday(u8),
+    SaveBatchRule,
+    CancelBatchRule,
+    DeleteBatchConfirm(i64),
+    DeleteBatchRule(i64, bool),
+    CancelBatchDelete,
     OpenLink(String),
     ToggleAutostart,
     ExportBackup,
@@ -88,6 +110,10 @@ pub(super) struct SettingsUi {
     rename_text: String,
     delete_confirm: Option<i64>,
     new_partition: Option<NewPartition>,
+    batch_rule: Option<BatchTodoModal>,
+    batch_delete_confirm: Option<i64>,
+    schedule_year: i32,
+    schedule_month: u32,
     restore_path: Option<PathBuf>,
     modal_guard: bool,
     reconciling: bool,
@@ -104,7 +130,26 @@ struct NewPartition {
     error: String,
 }
 
+#[derive(Clone)]
+struct BatchTodoModal {
+    id: Option<i64>,
+    content: String,
+    kind: u32,
+    dates: BTreeSet<NaiveDate>,
+    weekdays: BTreeSet<u8>,
+    monthdays: BTreeSet<u8>,
+    start_date: String,
+    end_date: String,
+    year: i32,
+    month: u32,
+    error: String,
+}
+
 impl SettingsUi {
+    fn modal_open(&self) -> bool {
+        self.new_partition.is_some() || self.batch_rule.is_some()
+    }
+
     pub(super) fn dragging(&self) -> bool {
         self.active_slider.is_some()
     }
@@ -240,6 +285,11 @@ fn divider(c: &mut Canvas, theme: &Theme, x: f32, y: f32, right: f32) {
 
 impl App {
     pub(super) fn open_settings(&mut self) -> Result<()> {
+        if self.settings_ui.schedule_month == 0 {
+            let today = Local::now().date_naive();
+            self.settings_ui.schedule_year = today.year();
+            self.settings_ui.schedule_month = today.month();
+        }
         if let Some(hwnd) = self.window(SETTINGS) {
             self.build_settings()?;
             unsafe {
@@ -347,10 +397,10 @@ impl App {
         self.settings_ui.scroll[page] =
             self.settings_ui.scroll[page].min(self.settings_ui.max_scroll[page]);
         let mut specs = Vec::new();
-        if self.settings_page == 2 && self.settings_ui.new_partition.is_none() {
+        if self.settings_page == 2 && !self.settings_ui.modal_open() {
             specs.extend(self.calendar_edit_specs(width)?);
         }
-        if self.settings_page == 1 && self.settings_ui.new_partition.is_none() {
+        if self.settings_page == 1 && !self.settings_ui.modal_open() {
             specs.extend(self.partition_edit_specs(width)?);
         }
         if let Some(modal) = &self.settings_ui.new_partition {
@@ -363,6 +413,9 @@ impl App {
                 limit: 100,
                 modal: true,
             });
+        }
+        if self.settings_ui.batch_rule.is_some() {
+            specs.extend(self.batch_edit_specs(width, height));
         }
         let wanted: HashSet<_> = specs.iter().map(|spec| spec.id).collect();
         self.settings_ui.reconciling = true;
@@ -384,7 +437,7 @@ impl App {
         for spec in specs {
             let visible = spec.modal
                 || (spec.bounds.top >= viewport.top && spec.bounds.bottom <= viewport.bottom);
-            let enabled = self.settings_ui.new_partition.is_none() || spec.modal;
+            let enabled = !self.settings_ui.modal_open() || spec.modal;
             let bounds = (
                 (spec.bounds.left * dpi).round() as i32,
                 (spec.bounds.top * dpi).round() as i32,
@@ -503,7 +556,7 @@ impl App {
             ("日历与节假日", Glyph::Calendar),
             ("常规与备份", Glyph::Settings),
         ];
-        let modal_open = self.settings_ui.new_partition.is_some();
+        let modal_open = self.settings_ui.modal_open();
         for (page, (name, icon)) in pages.iter().enumerate() {
             let r = rect(
                 12.0,
@@ -619,7 +672,11 @@ impl App {
             // Only the modal's hit targets participate while its scrim is shown.
             self.panes[index].hits.clear();
             self.settings_ui.focus_targets.clear();
-            self.draw_partition_modal(c, index, width, height)?;
+            if self.settings_ui.batch_rule.is_some() {
+                self.draw_batch_modal(c, index, width, height)?;
+            } else {
+                self.draw_partition_modal(c, index, width, height)?;
+            }
         }
         Ok(())
     }
@@ -637,7 +694,7 @@ impl App {
     fn settings_hit(&mut self, index: usize, r: R, action: SettingsAction) {
         self.settings_ui.focus_targets.push((r, action.clone()));
         let is_sidebar = matches!(action, SettingsAction::Page(_));
-        let is_modal = self.settings_ui.new_partition.is_some();
+        let is_modal = self.settings_ui.modal_open();
         let viewport = self.settings_ui.viewport;
         let r = if !is_sidebar && !is_modal {
             rect(
@@ -744,6 +801,21 @@ impl App {
         {
             return Ok(());
         }
+        if self.settings_ui.batch_rule.is_some()
+            && !matches!(
+                action,
+                SettingsAction::FocusEdit(_)
+                    | SettingsAction::BatchKind(_)
+                    | SettingsAction::BatchMonth(_)
+                    | SettingsAction::BatchDate(_)
+                    | SettingsAction::BatchWeekday(_)
+                    | SettingsAction::BatchMonthday(_)
+                    | SettingsAction::SaveBatchRule
+                    | SettingsAction::CancelBatchRule
+            )
+        {
+            return Ok(());
+        }
         let affects_calendar = matches!(
             action,
             SettingsAction::ToggleLunar
@@ -762,6 +834,7 @@ impl App {
                 self.settings_page = page.min(3);
                 self.settings_ui.rename = None;
                 self.settings_ui.delete_confirm = None;
+                self.settings_ui.batch_delete_confirm = None;
                 self.settings_ui.restore_path = None;
                 self.settings_ui.scale_open = false;
                 self.settings_ui.active_slider = None;
@@ -810,7 +883,7 @@ impl App {
     }
 
     pub(super) fn settings_wheel(&mut self, x: f32, y: f32, delta: f32) -> Result<()> {
-        if self.settings_ui.new_partition.is_some()
+        if self.settings_ui.modal_open()
             || self.settings_ui.modal_guard
             || self.settings_ui.reconciling
         {
@@ -945,6 +1018,9 @@ impl App {
             return Ok(());
         };
         if vk == VK_ESCAPE.0 as usize {
+            if self.settings_ui.batch_rule.is_some() {
+                return self.settings_action(SettingsAction::CancelBatchRule);
+            }
             if self.settings_ui.new_partition.is_some() {
                 return self.settings_action(SettingsAction::CancelModal);
             }
@@ -957,6 +1033,7 @@ impl App {
                 return self.settings_action(SettingsAction::RenameCancel);
             }
             self.settings_ui.delete_confirm = None;
+            self.settings_ui.batch_delete_confirm = None;
             self.settings_ui.restore_path = None;
             self.build_settings()?;
             self.invalidate_hwnd(hwnd);
@@ -985,7 +1062,7 @@ impl App {
             let action = actions[next].clone();
             let bounds = targets[next].0;
             if !matches!(action, Action::Settings(SettingsAction::Page(_)))
-                && self.settings_ui.new_partition.is_none()
+                && !self.settings_ui.modal_open()
             {
                 let page = self.settings_page.min(3) as usize;
                 let viewport = self.settings_ui.viewport;
@@ -1073,6 +1150,12 @@ impl App {
                             (*current as i32 + increment).rem_euclid(2) as u32,
                         ))
                     }
+                    SettingsAction::ScheduleMode(current) => Some(SettingsAction::ScheduleMode(
+                        (*current as i32 + increment).rem_euclid(4) as u32,
+                    )),
+                    SettingsAction::BatchKind(current) => Some(SettingsAction::BatchKind(
+                        (*current as i32 + increment).rem_euclid(3) as u32,
+                    )),
                     SettingsAction::Scale(current) => Some(SettingsAction::Scale(
                         (*current as i32 + increment).rem_euclid(3) as u32,
                     )),
@@ -1090,7 +1173,8 @@ impl App {
                 return self.settings_action(action);
             }
         }
-        if vk == VK_NEXT.0 as usize || vk == VK_PRIOR.0 as usize {
+        if !self.settings_ui.modal_open() && (vk == VK_NEXT.0 as usize || vk == VK_PRIOR.0 as usize)
+        {
             let direction = if vk == VK_NEXT.0 as usize { 1.0 } else { -1.0 };
             let page = self.settings_page.min(3) as usize;
             self.settings_ui.scroll[page] = (self.settings_ui.scroll[page]
@@ -1113,6 +1197,9 @@ impl App {
                 self.panes[index].focused = Some(Action::Settings(SettingsAction::FocusEdit(id)));
             }
             self.invalidate_settings();
+        }
+        if (BATCH_CONTENT_EDIT..=BATCH_END_EDIT).contains(&id) {
+            return self.batch_settings_edit(id, notification);
         }
         if notification == EDIT_CANCEL {
             if id == NEW_NAME_EDIT {
@@ -1198,7 +1285,7 @@ impl App {
                     + 8.0
                     + 516.0
             }
-            2 => 749.0,
+            2 => self.calendar_settings_content_height()?,
             _ => {
                 if self.settings_ui.restore_path.is_some() {
                     610.0
@@ -1219,7 +1306,10 @@ impl App {
 }
 
 fn is_settings_edit(id: u32) -> bool {
-    (LABEL_EDIT..LABEL_EDIT + 8).contains(&id) || id == RENAME_EDIT || id == NEW_NAME_EDIT
+    (LABEL_EDIT..LABEL_EDIT + 8).contains(&id)
+        || id == RENAME_EDIT
+        || id == NEW_NAME_EDIT
+        || (BATCH_CONTENT_EDIT..=BATCH_END_EDIT).contains(&id)
 }
 
 fn modal_rect(width: f32, height: f32) -> R {

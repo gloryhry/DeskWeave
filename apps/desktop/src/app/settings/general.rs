@@ -283,6 +283,9 @@ impl App {
                 self.partition_ui.clear();
                 self.settings_ui.scroll.fill(0.0);
                 self.folder_cache.clear();
+                self.resolved_refs.clear();
+                self.countdown_ui.events = self.store.countdown_events()?;
+                self.close_countdown_editor();
                 for partition in self.store.partitions()? {
                     self.populate_folder_cache_for(&partition);
                 }

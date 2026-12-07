@@ -1,4 +1,4 @@
-use crate::{AppConfig, HolidayDay, Store};
+use crate::{AppConfig, HolidayDay, Store, WorkScheduleConfig, WorkScheduleMode};
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Duration, NaiveDate};
 use lunar_rust::{
@@ -7,6 +7,74 @@ use lunar_rust::{
 };
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DayBadgeKind {
+    Off,
+    Work,
+}
+
+/// Resolve civil rest/work status. Manual decisions outrank official notices, then local rules.
+pub fn resolve_day_schedule(
+    date: NaiveDate,
+    holiday: Option<&HolidayDay>,
+    manual_override: Option<bool>,
+    schedule: &WorkScheduleConfig,
+) -> (bool, Option<DayBadgeKind>) {
+    let badge = |is_off| {
+        Some(if is_off {
+            DayBadgeKind::Off
+        } else {
+            DayBadgeKind::Work
+        })
+    };
+    if let Some(is_off) = manual_override {
+        return (is_off, badge(is_off));
+    }
+    if let Some(holiday) = holiday {
+        return (holiday.is_off_day, badge(holiday.is_off_day));
+    }
+    let weekday = date.weekday().number_from_monday() as u8;
+    let weekend = weekday >= 6;
+    match schedule.mode {
+        WorkScheduleMode::DoubleWeekend | WorkScheduleMode::CustomMonthly => (weekend, None),
+        WorkScheduleMode::SingleSunday => {
+            let is_off = weekday == schedule.rest_weekday;
+            (
+                is_off,
+                if weekend && !is_off {
+                    badge(false)
+                } else {
+                    None
+                },
+            )
+        }
+        WorkScheduleMode::BigSmallWeek => {
+            if weekday == schedule.rest_weekday {
+                return (true, None);
+            }
+            if weekday == schedule.alt_weekday {
+                // Config validation prevents malformed anchors. The default keeps this pure resolver safe
+                // for callers constructing an unvalidated config directly as well.
+                let anchor = NaiveDate::parse_from_str(&schedule.anchor_date, "%Y-%m-%d")
+                    .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 3).unwrap());
+                let date_monday =
+                    date - Duration::days(date.weekday().num_days_from_monday().into());
+                let anchor_monday =
+                    anchor - Duration::days(anchor.weekday().num_days_from_monday().into());
+                let even_week = (date_monday - anchor_monday).num_weeks().rem_euclid(2) == 0;
+                let is_off = if even_week {
+                    schedule.anchor_is_off
+                } else {
+                    !schedule.anchor_is_off
+                };
+                return (is_off, badge(is_off));
+            }
+            (false, if weekend { badge(false) } else { None })
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CalendarCell {
@@ -20,6 +88,9 @@ pub struct CalendarCell {
     pub has_notes: bool,
     pub unfinished_todos: usize,
     pub completed_todos: usize,
+    pub is_rest_day: bool,
+    pub badge: Option<DayBadgeKind>,
+    pub schedule_override: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,6 +173,12 @@ impl CalendarService {
                     solar_term.clear();
                 }
                 let summary = summaries.get(&date).cloned().unwrap_or_default();
+                let (is_rest_day, badge) = resolve_day_schedule(
+                    date,
+                    summary.holiday.as_ref(),
+                    summary.schedule_override,
+                    &config.schedule,
+                );
                 CalendarCell {
                     date,
                     in_month: date.month() == month && date.year() == year,
@@ -113,6 +190,9 @@ impl CalendarService {
                     has_notes: summary.has_notes,
                     unfinished_todos: summary.unfinished_todos,
                     completed_todos: summary.completed_todos,
+                    is_rest_day,
+                    badge,
+                    schedule_override: summary.schedule_override,
                 }
             })
             .collect();
@@ -134,6 +214,174 @@ impl CalendarService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn date(text: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn schedule_priority_and_badge_rules() {
+        let saturday = date("2026-01-03");
+        let sunday = date("2026-01-04");
+        let monday = date("2026-01-05");
+        let default = WorkScheduleConfig::default();
+        assert_eq!(
+            resolve_day_schedule(saturday, None, None, &default),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_day_schedule(sunday, None, None, &default),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_day_schedule(monday, None, None, &default),
+            (false, None)
+        );
+        let official = HolidayDay {
+            date: saturday,
+            name: "调休".into(),
+            is_off_day: false,
+            source_year: 2026,
+        };
+        assert_eq!(
+            resolve_day_schedule(saturday, Some(&official), None, &default),
+            (false, Some(DayBadgeKind::Work))
+        );
+        assert_eq!(
+            resolve_day_schedule(saturday, Some(&official), Some(true), &default),
+            (true, Some(DayBadgeKind::Off))
+        );
+        assert_eq!(
+            resolve_day_schedule(sunday, None, Some(false), &default),
+            (false, Some(DayBadgeKind::Work))
+        );
+        let single = WorkScheduleConfig {
+            mode: WorkScheduleMode::SingleSunday,
+            ..default.clone()
+        };
+        assert_eq!(
+            resolve_day_schedule(saturday, None, None, &single),
+            (false, Some(DayBadgeKind::Work))
+        );
+        assert_eq!(
+            resolve_day_schedule(sunday, None, None, &single),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_day_schedule(monday, None, None, &single),
+            (false, None)
+        );
+        let custom = WorkScheduleConfig {
+            mode: WorkScheduleMode::CustomMonthly,
+            ..default
+        };
+        assert_eq!(
+            resolve_day_schedule(saturday, None, None, &custom),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_day_schedule(monday, None, Some(true), &custom),
+            (true, Some(DayBadgeKind::Off))
+        );
+        assert_eq!(
+            serde_json::from_str::<DayBadgeKind>("\"off\"").unwrap(),
+            DayBadgeKind::Off
+        );
+        assert_eq!(
+            serde_json::to_string(&DayBadgeKind::Work).unwrap(),
+            "\"work\""
+        );
+    }
+
+    #[test]
+    fn alternating_weeks_are_monday_based_in_both_directions() {
+        let schedule = WorkScheduleConfig {
+            mode: WorkScheduleMode::BigSmallWeek,
+            ..WorkScheduleConfig::default()
+        };
+        for (day, off) in [
+            ("2025-12-20", true),
+            ("2025-12-27", false),
+            ("2026-01-03", true),
+            ("2026-01-10", false),
+            ("2026-01-17", true),
+            ("2026-02-07", false),
+        ] {
+            assert_eq!(
+                resolve_day_schedule(date(day), None, None, &schedule),
+                (
+                    off,
+                    Some(if off {
+                        DayBadgeKind::Off
+                    } else {
+                        DayBadgeKind::Work
+                    })
+                ),
+                "{day}"
+            );
+        }
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-11"), None, None, &schedule),
+            (true, None)
+        );
+        let reverse = WorkScheduleConfig {
+            anchor_is_off: false,
+            ..schedule.clone()
+        };
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-03"), None, None, &reverse),
+            (false, Some(DayBadgeKind::Work))
+        );
+        let weekday_alt = WorkScheduleConfig {
+            rest_weekday: 2,
+            alt_weekday: 5,
+            anchor_date: "2025-12-31".into(),
+            ..schedule
+        };
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-02"), None, None, &weekday_alt),
+            (true, Some(DayBadgeKind::Off))
+        );
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-03"), None, None, &weekday_alt),
+            (false, Some(DayBadgeKind::Work))
+        );
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-04"), None, None, &weekday_alt),
+            (false, Some(DayBadgeKind::Work))
+        );
+        assert_eq!(
+            resolve_day_schedule(date("2026-01-06"), None, None, &weekday_alt),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn manual_schedule_agrees_in_month_year_and_neighbor_cells() {
+        let store = Store::open_memory().unwrap();
+        let day = date("2026-01-03");
+        store.set_schedule_override(day, Some(false)).unwrap();
+        let config = AppConfig {
+            show_lunar: false,
+            show_solar_terms: false,
+            ..AppConfig::default()
+        };
+        let january = CalendarService::month(2026, 1, day, &store, &config).unwrap();
+        let december = CalendarService::month(2025, 12, day, &store, &config).unwrap();
+        let year = CalendarService::year(2026, day, &store, &config).unwrap();
+        for month in [&january, &december, &year[0]] {
+            let cell = month.cells.iter().find(|cell| cell.date == day).unwrap();
+            assert_eq!(cell.schedule_override, Some(false));
+            assert!(!cell.is_rest_day);
+            assert_eq!(cell.badge, Some(DayBadgeKind::Work));
+        }
+        store.set_schedule_override(day, None).unwrap();
+        let month = CalendarService::month(2026, 1, day, &store, &config).unwrap();
+        let cell = month.cells.iter().find(|cell| cell.date == day).unwrap();
+        assert_eq!(cell.schedule_override, None);
+        assert!(cell.is_rest_day);
+        assert_eq!(cell.badge, None);
+    }
 
     #[test]
     fn leap_year_and_week_start_keep_a_stable_six_row_grid() {

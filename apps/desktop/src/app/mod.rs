@@ -30,6 +30,7 @@ use windows::{
 };
 mod backdrop;
 mod calendar;
+mod countdown;
 mod memo;
 mod partition;
 mod settings;
@@ -50,6 +51,8 @@ const CAL: isize = 2;
 const DIV: isize = 3;
 const SETTINGS: isize = 4;
 const MEMO: isize = 5;
+const COUNTDOWN: isize = 6;
+const COUNTDOWN_EDITOR: isize = 7;
 const PART: isize = 1000;
 thread_local! { static APP:Cell<*mut App>=const{Cell::new(std::ptr::null_mut())}; }
 
@@ -66,6 +69,7 @@ enum Action {
     PartitionCollapse(i64),
     JumpMonth(u32),
     Memo(memo::MemoAction),
+    Countdown(countdown::CountdownAction),
     Settings(settings::SettingsAction),
 }
 struct Hit {
@@ -85,7 +89,12 @@ struct Pane {
     mouse: (f32, f32),
 }
 enum WorkResult {
-    DirectoryRefresh(Vec<host::ShellItem>, HashMap<i64, Vec<host::ShellItem>>),
+    DirectoryRefresh(
+        Vec<host::ShellItem>,
+        HashMap<i64, Vec<host::ShellItem>>,
+        HashMap<i64, Vec<String>>,
+        HashMap<String, host::ShellItem>,
+    ),
     RefreshFailed(String),
     Wallpaper(u64, PathBuf, Vec<BingImage>),
     Prepared(u64, WallpaperSource, PathBuf, PreparedImage),
@@ -131,6 +140,7 @@ struct App {
     partition_ui: HashMap<i64, partition::PartitionUiState>,
     settings_ui: settings::SettingsUi,
     memo_ui: memo::MemoUi,
+    countdown_ui: countdown::CountdownUi,
     system_dark: bool,
     edit_brush: HBRUSH,
     memo_edit_brush: HBRUSH,
@@ -158,6 +168,7 @@ struct App {
     wallpaper_generation: u64,
     wallpaper_request: u64,
     folder_cache: HashMap<i64, Vec<host::ShellItem>>,
+    resolved_refs: HashMap<String, host::ShellItem>,
     refresh_inflight: bool,
     refresh_again: bool,
     shell_registrations: Vec<u32>,
@@ -185,6 +196,34 @@ fn rect(l: f32, t: f32, r: f32, b: f32) -> R {
 fn contains(r: R, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
+fn compare_shell_items(a: &host::ShellItem, b: &host::ShellItem) -> std::cmp::Ordering {
+    a.category
+        .cmp(&b.category)
+        .then_with(|| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        })
+        .then_with(|| a.parsing_name.cmp(&b.parsing_name))
+}
+
+fn reference_shell_item(reference: &bizhi_core::ShellItem) -> host::ShellItem {
+    let file_path = if reference.parsing_name.starts_with("::") {
+        None
+    } else {
+        Some(PathBuf::from(&reference.parsing_name))
+    };
+    host::ShellItem {
+        category: host::classify_shell_item(&reference.parsing_name, file_path.as_deref()),
+        display_name: reference
+            .display_name
+            .clone()
+            .unwrap_or_else(|| reference.parsing_name.clone()),
+        parsing_name: reference.parsing_name.clone(),
+        file_path,
+    }
+}
+
 fn read_folder_items(path: &std::path::Path) -> Vec<host::ShellItem> {
     let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
@@ -193,19 +232,16 @@ fn read_folder_items(path: &std::path::Path) -> Vec<host::ShellItem> {
         .filter_map(|entry| entry.ok())
         .map(|entry| {
             let path = entry.path();
+            let parsing_name = path.to_string_lossy().into_owned();
             host::ShellItem {
-                parsing_name: path.to_string_lossy().into_owned(),
+                category: host::classify_shell_item(&parsing_name, Some(&path)),
+                parsing_name,
                 display_name: entry.file_name().to_string_lossy().into_owned(),
                 file_path: Some(path),
             }
         })
         .collect();
-    items.sort_by(|a, b| {
-        a.display_name
-            .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
-            .then_with(|| a.parsing_name.cmp(&b.parsing_name))
-    });
+    items.sort_by(compare_shell_items);
     items
 }
 
@@ -339,6 +375,7 @@ pub fn run() -> Result<()> {
             partition_ui: HashMap::new(),
             settings_ui: settings::SettingsUi::default(),
             memo_ui: memo::MemoUi::default(),
+            countdown_ui: countdown::CountdownUi::default(),
             system_dark: host::system_uses_dark_theme(),
             edit_brush: HBRUSH::default(),
             memo_edit_brush: HBRUSH::default(),
@@ -366,6 +403,7 @@ pub fn run() -> Result<()> {
             wallpaper_generation: 0,
             wallpaper_request: 0,
             folder_cache: HashMap::new(),
+            resolved_refs: HashMap::new(),
             refresh_inflight: false,
             refresh_again: false,
             shell_registrations: vec![],
@@ -397,14 +435,21 @@ pub fn run() -> Result<()> {
             Some(std::ptr::null()),
         )?;
         let icon = app_icon();
-        app.tray = Some(hr(host::TrayIcon::new(
+        match hr(host::TrayIcon::new(
             app.controller,
             1,
             TRAY,
             icon,
             "壁纸工作台 · 分区日历壁纸",
-        ))?);
+        )) {
+            Ok(tray) => app.tray = Some(tray),
+            Err(error) if preview || host_smoke => {
+                log(&app.paths, &format!("预览/冒烟模式跳过托盘注册：{error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
         app.desktop = hr(host::enumerate_desktop_items())?;
+        app.countdown_ui.events = app.store.countdown_events()?;
         app.refresh_files()?;
         app.wallpaper = match app.config.wallpaper.source {
             WallpaperSource::System => None,
@@ -465,7 +510,7 @@ pub fn run() -> Result<()> {
                 && !app.ime
                 && app.window(MEMO) == Some(GetAncestor(msg.hwnd, GA_ROOT))
             {
-                if let Err(error) = app.open_memo(None) {
+                if let Err(error) = app.memo_escape() {
                     app.fault(error);
                 }
                 continue;
@@ -511,6 +556,9 @@ impl App {
             }
         }
         if let Some(hwnd) = self.window(SETTINGS) {
+            set_window_dark_titlebar(hwnd, theme.is_dark);
+        }
+        if let Some(hwnd) = self.window(COUNTDOWN_EDITOR) {
             set_window_dark_titlebar(hwnd, theme.is_dark);
         }
         self.invalidate();
@@ -650,6 +698,24 @@ impl App {
             )?;
         }
         self.reposition_memo()?;
+        if let Some(hwnd) = self.window(COUNTDOWN) {
+            let bounds = if self.countdown_ui.expanded {
+                zones.countdown_expanded
+            } else {
+                zones.countdown_collapsed
+            };
+            self.reposition_pane(hwnd, self.visual_screen_rect(bounds, true))?;
+            unsafe {
+                let _ = ShowWindow(
+                    hwnd,
+                    if self.year_view {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        }
         Ok(())
     }
     fn initialize_default_layout(&mut self, newly_created: bool) -> Result<()> {
@@ -968,6 +1034,7 @@ impl App {
         }
         self.quit = true;
         let _ = self.flush_memo();
+        self.close_countdown_editor();
         self.takeover = None;
         self.tray = None;
         self.attachments.clear();
@@ -1001,14 +1068,14 @@ impl App {
     }
     fn new_pane(&mut self, kind: isize, title: &str, r: host::Rect, normal: bool) -> Result<HWND> {
         unsafe {
-            let style = if kind == MEMO {
+            let style = if kind == MEMO || kind == COUNTDOWN_EDITOR {
                 WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
             } else if normal {
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
             } else {
                 WS_POPUP
             };
-            let ex = if kind == MEMO {
+            let ex = if kind == MEMO || kind == COUNTDOWN_EDITOR {
                 WS_EX_TOOLWINDOW
             } else if normal {
                 WS_EX_APPWINDOW
@@ -1096,7 +1163,7 @@ impl App {
         let old: Vec<_> = self
             .panes
             .iter()
-            .filter(|p| p.kind != SETTINGS && p.kind != MEMO)
+            .filter(|p| p.kind != SETTINGS && p.kind != MEMO && p.kind != COUNTDOWN_EDITOR)
             .map(|p| p.hwnd)
             .collect();
         for hwnd in old {
@@ -1150,6 +1217,22 @@ impl App {
         unsafe {
             let _ = ShowWindow(cal, SW_SHOWNOACTIVATE);
         }
+        let countdown_bounds = if self.countdown_ui.expanded {
+            zones.countdown_expanded
+        } else {
+            zones.countdown_collapsed
+        };
+        let countdown_rect = self.visual_screen_rect(countdown_bounds, true);
+        let countdown = self.new_pane(COUNTDOWN, "壁纸工作台 倒计时", countdown_rect, false)?;
+        if let Some(h) = &mut self.host {
+            self.attachments
+                .push(hr(h.attach_interactive(countdown, countdown_rect))?);
+        }
+        unsafe {
+            // DesktopHost validates every interactive attachment before takeover.
+            // Apply the year-view hide only after that validation has completed.
+            let _ = ShowWindow(countdown, SW_SHOWNOACTIVATE);
+        }
         let dr = self.visual_screen_rect(zones.splitter, false);
         let div = self.new_pane(DIV, "壁纸工作台 分界", dr, false)?;
         if let Some(h) = &mut self.host {
@@ -1165,7 +1248,7 @@ impl App {
         let desktop_windows: Vec<_> = self
             .panes
             .iter()
-            .filter(|p| p.kind != SETTINGS && p.kind != MEMO)
+            .filter(|p| p.kind != SETTINGS && p.kind != MEMO && p.kind != COUNTDOWN_EDITOR)
             .map(|p| p.hwnd)
             .collect();
         for hwnd in desktop_windows {
@@ -1188,86 +1271,90 @@ impl App {
             }
         }
         self.setup_file_watches()?;
+        self.update_calendar_layout()?;
         self.host_retries = 0;
         self.queue_refresh();
         self.invalidate();
         Ok(())
     }
     fn refresh_files(&mut self) -> Result<()> {
-        self.files.clear();
         self.refresh_partitions_cache()?;
         let parts = self.partitions_cache.clone();
-        let mut assigned = HashSet::new();
-        for p in &parts {
-            if p.id != 1 && p.kind == PartitionKind::Virtual {
-                for i in self.store.items(p.id)? {
-                    assigned.insert(i.parsing_name);
-                }
-            }
-        }
+        let references = parts
+            .iter()
+            .map(|p| Ok((p.id, self.store.items(p.id)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        let assigned: HashSet<_> = parts
+            .iter()
+            .filter(|p| p.id != 1 && p.kind == PartitionKind::Virtual)
+            .flat_map(|p| references.get(&p.id).into_iter().flatten())
+            .map(|item| item.parsing_name.clone())
+            .collect();
+        let mut files = HashMap::new();
         for p in parts {
-            let items = if p.id == 1 {
-                let mut items: Vec<_> = self
-                    .desktop
-                    .iter()
-                    .filter(|i| !assigned.contains(&i.parsing_name))
-                    .cloned()
-                    .collect();
-                for reference in self.store.items(p.id)? {
-                    if !assigned.contains(&reference.parsing_name)
-                        && !items
-                            .iter()
-                            .any(|i| i.parsing_name == reference.parsing_name)
-                    {
-                        items.push(host::ShellItem {
-                            display_name: reference
-                                .display_name
-                                .unwrap_or_else(|| reference.parsing_name.clone()),
-                            file_path: if reference.parsing_name.starts_with("::") {
-                                None
-                            } else {
-                                Some(PathBuf::from(&reference.parsing_name))
-                            },
-                            parsing_name: reference.parsing_name,
-                        });
-                    }
-                }
-                let order: HashMap<_, _> = self
-                    .store
-                    .items(p.id)?
-                    .into_iter()
-                    .map(|item| (item.parsing_name, item.sort_order))
-                    .collect();
-                items
-                    .sort_by_key(|item| order.get(&item.parsing_name).copied().unwrap_or(i32::MAX));
-                items
-            } else if p.kind == PartitionKind::Folder {
+            let refs = references.get(&p.id).cloned().unwrap_or_default();
+            let mut items = if p.kind == PartitionKind::Folder {
                 self.folder_cache.get(&p.id).cloned().unwrap_or_default()
             } else {
-                self.store
-                    .items(p.id)?
-                    .into_iter()
-                    .map(|i| {
-                        self.desktop
+                let mut items = if p.id == 1 {
+                    self.desktop
+                        .iter()
+                        .filter(|item| !assigned.contains(&item.parsing_name))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                for reference in &refs {
+                    if (p.id == 1 && assigned.contains(&reference.parsing_name))
+                        || items
                             .iter()
-                            .find(|d| d.parsing_name == i.parsing_name)
-                            .cloned()
-                            .unwrap_or(host::ShellItem {
-                                display_name: i
-                                    .display_name
-                                    .unwrap_or_else(|| i.parsing_name.clone()),
-                                file_path: if i.parsing_name.starts_with("::") {
-                                    None
-                                } else {
-                                    Some(PathBuf::from(&i.parsing_name))
-                                },
-                                parsing_name: i.parsing_name,
-                            })
-                    })
-                    .collect()
+                            .any(|item| item.parsing_name == reference.parsing_name)
+                    {
+                        continue;
+                    }
+                    let resolved = self
+                        .desktop
+                        .iter()
+                        .find(|item| item.parsing_name == reference.parsing_name)
+                        .or_else(|| self.resolved_refs.get(&reference.parsing_name))
+                        .cloned()
+                        .unwrap_or_else(|| reference_shell_item(reference));
+                    // Background reconciliation removes references; never show a local
+                    // missing file as a placeholder while that refresh is in flight.
+                    if host::shell_item_exists(
+                        &resolved.parsing_name,
+                        resolved.file_path.as_deref(),
+                    ) {
+                        items.push(resolved);
+                    }
+                }
+                items
             };
-            self.files.insert(p.id, items);
+            if p.kind == PartitionKind::Virtual && self.store.is_partition_custom_sorted(p.id)? {
+                let order: HashMap<_, _> = refs
+                    .iter()
+                    .map(|item| (item.parsing_name.as_str(), item.sort_order))
+                    .collect();
+                items.sort_by(|a, b| {
+                    order
+                        .get(a.parsing_name.as_str())
+                        .copied()
+                        .unwrap_or(i32::MAX)
+                        .cmp(
+                            &order
+                                .get(b.parsing_name.as_str())
+                                .copied()
+                                .unwrap_or(i32::MAX),
+                        )
+                        .then_with(|| compare_shell_items(a, b))
+                });
+            } else {
+                items.sort_by(compare_shell_items);
+            }
+            files.insert(p.id, items);
         }
+        self.files = files;
         self.invalidate();
         Ok(())
     }
@@ -1293,7 +1380,10 @@ impl App {
                     .add_item(target, &item.parsing_name, Some(&item.display_name))?;
             }
         }
-        self.refresh_files()
+        self.refresh_files()?;
+        self.setup_file_watches()?;
+        self.queue_refresh();
+        Ok(())
     }
     fn accept_file_drop(&mut self, pid: i64, drop: host::FileDrop) -> Result<()> {
         let partition = self
@@ -1346,13 +1436,36 @@ impl App {
                 }
             }
         }
-        for partition in self.store.partitions()? {
+        let partitions = self.store.partitions()?;
+        for partition in &partitions {
             if partition.kind == PartitionKind::Folder
-                && let Some(path) = partition.target_path
+                && let Some(path) = &partition.target_path
             {
                 paths.push(PathBuf::from(path));
             }
         }
+        let recursive_paths: HashSet<_> = paths.iter().cloned().collect();
+        let mut external_parents = Vec::new();
+        for partition in partitions
+            .iter()
+            .filter(|p| p.kind == PartitionKind::Virtual)
+        {
+            for reference in self.store.items(partition.id)? {
+                if reference.parsing_name.starts_with("::")
+                    || reference.parsing_name.starts_with(r"\\")
+                {
+                    continue;
+                }
+                if let Some(parent) = std::path::Path::new(&reference.parsing_name).parent()
+                    && parent.is_dir()
+                {
+                    external_parents.push(parent.to_owned());
+                }
+            }
+        }
+        external_parents.sort();
+        external_parents.dedup();
+        paths.extend(external_parents.into_iter().take(64));
         paths.sort();
         paths.dedup();
         if paths == self.watched_paths && !self.shell_registrations.is_empty() {
@@ -1377,7 +1490,7 @@ impl App {
                 }
                 let entry = SHChangeNotifyEntry {
                     pidl,
-                    fRecursive: BOOL(1),
+                    fRecursive: BOOL::from(recursive_paths.contains(path)),
                 };
                 let registration = SHChangeNotifyRegister(
                     self.controller,
@@ -1446,6 +1559,19 @@ impl App {
                 return;
             }
         };
+        let virtual_references = match parts
+            .iter()
+            .filter(|p| p.kind == PartitionKind::Virtual)
+            .map(|p| Ok((p.id, self.store.items(p.id)?)))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(items) => items,
+            Err(error) => {
+                self.refresh_inflight = false;
+                self.fault(error);
+                return;
+            }
+        };
         let tx = self.sender.clone();
         let hwnd = self.controller.0 as usize;
         std::thread::spawn(move || {
@@ -1464,7 +1590,44 @@ impl App {
                         folders.insert(p.id, items);
                     }
                 }
-                Ok(WorkResult::DirectoryRefresh(desktop, folders))
+                let desktop_names: HashSet<_> = desktop
+                    .iter()
+                    .map(|item| item.parsing_name.as_str())
+                    .collect();
+                let mut stale_refs = HashMap::<i64, Vec<String>>::new();
+                let mut resolved_refs = HashMap::new();
+                for (pid, references) in virtual_references {
+                    for reference in references {
+                        if desktop_names.contains(reference.parsing_name.as_str()) {
+                            continue;
+                        }
+                        let fallback = reference_shell_item(&reference);
+                        if !host::shell_item_exists(
+                            &fallback.parsing_name,
+                            fallback.file_path.as_deref(),
+                        ) {
+                            stale_refs
+                                .entry(pid)
+                                .or_default()
+                                .push(reference.parsing_name);
+                            continue;
+                        }
+                        // Do not ask Shell to connect to offline network paths.
+                        let item = if reference.parsing_name.starts_with(r"\\") {
+                            fallback
+                        } else {
+                            host::shell_item_from_parsing_name(&reference.parsing_name)
+                                .unwrap_or(fallback)
+                        };
+                        resolved_refs.insert(reference.parsing_name, item);
+                    }
+                }
+                Ok(WorkResult::DirectoryRefresh(
+                    desktop,
+                    folders,
+                    stale_refs,
+                    resolved_refs,
+                ))
             })();
             let _ = tx.send(match result {
                 Ok(result) => result,
@@ -1575,6 +1738,10 @@ impl App {
                 self.draw_partition(&mut c, i, kind as i64 - PART as i64, w, h)?;
             } else if kind == SETTINGS {
                 self.draw_settings(&mut c, i, w, h)?;
+            } else if kind == COUNTDOWN {
+                self.draw_countdown(&mut c, i, w, h)?;
+            } else if kind == COUNTDOWN_EDITOR {
+                self.draw_countdown_editor(&mut c, i, w, h)?;
             } else if kind == MEMO {
                 self.draw_memo(&mut c, i, w, h)?;
             }
@@ -1632,6 +1799,7 @@ impl App {
             match action {
                 Action::Settings(action) => self.settings_action(action)?,
                 Action::Memo(action) => self.memo_action(action)?,
+                Action::Countdown(action) => self.countdown_action(action)?,
                 Action::PartitionCollapse(pid) => self.toggle_partition(pid)?,
                 Action::PartitionMenu(pid) => self.partition_menu(pid)?,
                 other => {
@@ -1651,6 +1819,14 @@ impl App {
                 (6002, "折叠 / 展开"),
                 (6004, "重命名分区"),
             ];
+            if self.store.is_partition_custom_sorted(pid)?
+                && self
+                    .partitions_cache
+                    .iter()
+                    .any(|p| p.id == pid && p.kind == PartitionKind::Virtual)
+            {
+                menu.push((6006, "恢复默认分类排序"));
+            }
             if pid != 1 {
                 menu.extend([(6005, "隐藏分区"), (6003, "删除分区（保留文件）")]);
             }
@@ -1666,6 +1842,10 @@ impl App {
                         self.settings_action(settings::SettingsAction::Rename(pid))?;
                     }
                     6002 => self.toggle_partition(pid)?,
+                    6006 => {
+                        self.store.set_partition_custom_sorted(pid, false)?;
+                        self.refresh_files()?;
+                    }
                     6005 => {
                         if let Some(mut p) =
                             self.store.partitions()?.into_iter().find(|p| p.id == pid)
@@ -1691,6 +1871,47 @@ impl App {
             return Ok(());
         };
         let kind = self.panes[index].kind;
+        if kind == CAL {
+            let mut point = POINT { x, y };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut point);
+            }
+            let date = self.panes[index].hits.iter().find_map(|hit| {
+                if contains(
+                    hit.rect,
+                    point.x as f32 / self.dpi,
+                    point.y as f32 / self.dpi,
+                ) && let Action::Date(date) = hit.action
+                {
+                    Some(date)
+                } else {
+                    None
+                }
+            });
+            if let Some(date) = date {
+                let choice = hr(host::show_menu(
+                    hwnd,
+                    x,
+                    y,
+                    &[
+                        (7001, "设为休息日（休）"),
+                        (7002, "设为工作日（班）"),
+                        (7003, "恢复默认排班"),
+                    ],
+                ))?;
+                let override_value = match choice {
+                    Some(7001) => Some(Some(true)),
+                    Some(7002) => Some(Some(false)),
+                    Some(7003) => Some(None),
+                    _ => None,
+                };
+                if let Some(value) = override_value {
+                    self.store.set_schedule_override(date, value)?;
+                    self.invalidate();
+                }
+            }
+            return Ok(());
+        }
         if kind < PART {
             return Ok(());
         }
@@ -1750,6 +1971,9 @@ impl App {
             if !items.is_empty() {
                 hr(host::shell_context_menu(hwnd, &items, x, y))?;
                 self.queue_refresh();
+                unsafe {
+                    SetTimer(Some(self.controller), REFRESH_TIMER, 350, None);
+                }
             }
         } else {
             self.partition_menu(kind as i64 - PART as i64)?;
@@ -1912,12 +2136,36 @@ impl App {
     fn receive(&mut self) -> Result<()> {
         while let Ok(msg) = self.receiver.try_recv() {
             match msg {
-                WorkResult::DirectoryRefresh(items, folders) => {
+                WorkResult::DirectoryRefresh(items, folders, stale_refs, resolved_refs) => {
                     self.refresh_inflight = false;
                     self.desktop = items;
+                    for (pid, paths) in stale_refs {
+                        // A file may have been restored since the worker's snapshot.
+                        // Recheck immediately before deleting only its local reference.
+                        let paths = paths
+                            .into_iter()
+                            .filter(|path| {
+                                !self.desktop.iter().any(|item| item.parsing_name == *path)
+                                    && !host::shell_item_exists(
+                                        path,
+                                        if path.starts_with("::") {
+                                            None
+                                        } else {
+                                            Some(std::path::Path::new(path))
+                                        },
+                                    )
+                            })
+                            .collect::<Vec<_>>();
+                        self.store.delete_items_by_paths(pid, &paths)?;
+                        for path in paths {
+                            self.selected.remove(&path);
+                        }
+                    }
                     self.folder_cache = folders;
+                    self.resolved_refs = resolved_refs;
                     self.clear_icons();
                     self.refresh_files()?;
+                    self.setup_file_watches()?;
                     if self.refresh_again {
                         self.refresh_again = false;
                         self.queue_refresh();
@@ -2047,7 +2295,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return Ok(Some(LRESULT(0)));
                 }
                 WM_ERASEBKGND => {
-                    if kind == SETTINGS || kind == MEMO {
+                    if kind == SETTINGS || kind == MEMO || kind == COUNTDOWN_EDITOR {
                         let brush = if kind == SETTINGS {
                             app.settings_bg_brush
                         } else {
@@ -2070,6 +2318,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.build_settings()?;
                     } else if kind == MEMO {
                         app.layout_memo_controls()?;
+                    } else if kind == COUNTDOWN_EDITOR {
+                        app.layout_countdown_editor()?;
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -2078,9 +2328,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     if let Some(i) = app.pane_index(hwnd)
                         && let Some(c) = app.panes[i].canvas.as_mut()
                     {
-                        c.set_dpi(if kind == MEMO { app.dpi * 96. } else { dpi });
+                        c.set_dpi(if kind == MEMO || kind == COUNTDOWN_EDITOR {
+                            app.dpi * 96.
+                        } else {
+                            dpi
+                        });
                     }
-                    if kind == SETTINGS || kind == MEMO {
+                    if kind == SETTINGS || kind == MEMO || kind == COUNTDOWN_EDITOR {
                         let suggested = &*(l.0 as *const RECT);
                         let _ = SetWindowPos(
                             hwnd,
@@ -2100,6 +2354,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                             let day = app.store.day(date)?;
                             app.build_memo(hwnd, &day)?;
                         }
+                    } else if kind == COUNTDOWN_EDITOR {
+                        app.layout_countdown_editor()?;
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -2119,8 +2375,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.begin_split_preview();
                         app.split_dragging = true;
                         SetCapture(hwnd);
+                    } else if kind == MEMO && app.memo_down(hwnd, x, y)? {
+                        // The memo owns capture until the drag/resize gesture ends.
                     } else {
-                        if kind == SETTINGS || kind == MEMO {
+                        if kind == SETTINGS || kind == MEMO || kind == COUNTDOWN_EDITOR {
                             let _ = SetFocus(Some(hwnd));
                         }
                         app.click(hwnd, x, y, msg == WM_LBUTTONDBLCLK)?;
@@ -2163,6 +2421,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.partition_move(hwnd, x, y)?;
                     } else if kind == SETTINGS {
                         app.settings_pointer(x, y, app.settings_ui.dragging())?;
+                    } else if kind == MEMO {
+                        app.memo_move(hwnd)?;
                     }
                 }
                 WM_MOUSELEAVE => {
@@ -2193,7 +2453,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     set_cursor_kind(cursor);
                     return Ok(Some(LRESULT(1)));
                 }
-                WM_SETCURSOR if kind == SETTINGS || kind == MEMO => {
+                WM_SETCURSOR if kind == MEMO => {
+                    if !app.memo_dragging() && HWND(w.0 as *mut _) != hwnd {
+                        return Ok(None);
+                    }
+                    let mut point = POINT::default();
+                    GetCursorPos(&mut point)?;
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    set_cursor_kind(app.memo_cursor(
+                        hwnd,
+                        point.x as f32 / app.dpi,
+                        point.y as f32 / app.dpi,
+                    ));
+                    return Ok(Some(LRESULT(1)));
+                }
+                WM_SETCURSOR
+                    if kind == SETTINGS || kind == COUNTDOWN || kind == COUNTDOWN_EDITOR =>
+                {
+                    if !app.memo_dragging() && HWND(w.0 as *mut _) != hwnd {
+                        return Ok(None);
+                    }
                     let mut point = POINT::default();
                     GetCursorPos(&mut point)?;
                     let _ = ScreenToClient(hwnd, &mut point);
@@ -2222,6 +2501,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.persist_layout()?;
                     } else if app.partition_dragging() {
                         app.partition_up()?;
+                    } else if kind == MEMO && app.memo_dragging() {
+                        app.memo_up(hwnd)?;
                     }
                     if kind == SETTINGS {
                         app.settings_release()?;
@@ -2236,6 +2517,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.calendar_wheel(delta)?;
                     } else if kind == MEMO {
                         app.memo_wheel(delta)?;
+                    } else if kind == COUNTDOWN {
+                        app.countdown_wheel(delta)?;
                     } else if kind == SETTINGS {
                         let (x, y) = xy(l);
                         let mut point = POINT {
@@ -2259,15 +2542,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.settings_edit(id, notification)?;
                     } else if kind == MEMO {
                         app.memo_edit(id, notification)?;
+                    } else if kind == COUNTDOWN_EDITOR {
+                        app.countdown_edit(id, notification)?;
                     }
                 }
-                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC if kind == SETTINGS || kind == MEMO => {
+                WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
+                    if kind == SETTINGS || kind == MEMO || kind == COUNTDOWN_EDITOR =>
+                {
                     let theme = app.theme();
                     let dc = HDC(w.0 as *mut _);
                     SetBkMode(dc, OPAQUE);
                     SetTextColor(
                         dc,
-                        COLORREF(if kind == MEMO {
+                        COLORREF(if kind == MEMO || kind == COUNTDOWN_EDITOR {
                             theme.memo_edit_text_rgb
                         } else {
                             theme.edit_text_rgb
@@ -2275,13 +2562,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     );
                     SetBkColor(
                         dc,
-                        COLORREF(if kind == MEMO {
+                        COLORREF(if kind == MEMO || kind == COUNTDOWN_EDITOR {
                             theme.memo_edit_bg_rgb
                         } else {
                             theme.edit_bg_rgb
                         }),
                     );
-                    return Ok(Some(LRESULT(if kind == MEMO {
+                    return Ok(Some(LRESULT(if kind == MEMO || kind == COUNTDOWN_EDITOR {
                         app.memo_edit_brush.0 as isize
                     } else {
                         app.edit_brush.0 as isize
@@ -2309,6 +2596,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 WM_CLOSE => {
                     if kind == MEMO {
                         app.open_memo(None)?;
+                    } else if kind == COUNTDOWN_EDITOR {
+                        app.close_countdown_editor();
                     } else if kind == SETTINGS {
                         app.destroy_settings();
                     } else {
@@ -2351,7 +2640,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         return Ok(Some(LRESULT(0)));
                     }
                     if w.0 == VK_ESCAPE.0 as usize && kind == MEMO && !app.ime {
-                        app.open_memo(None)?;
+                        app.memo_escape()?;
+                        return Ok(Some(LRESULT(0)));
+                    }
+                    if w.0 == VK_ESCAPE.0 as usize && kind == COUNTDOWN_EDITOR {
+                        app.close_countdown_editor();
                         return Ok(Some(LRESULT(0)));
                     }
                 }
@@ -2381,11 +2674,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                     if let Some(desktop) = &app.host {
                                         desktop.flush_desktop_icons_surface();
                                     }
-                                    for pane in app
-                                        .panes
-                                        .iter()
-                                        .filter(|pane| pane.kind != SETTINGS && pane.kind != MEMO)
-                                    {
+                                    for pane in app.panes.iter().filter(|pane| {
+                                        pane.kind != SETTINGS
+                                            && pane.kind != MEMO
+                                            && pane.kind != COUNTDOWN_EDITOR
+                                    }) {
                                         app.invalidate_hwnd(pane.hwnd);
                                     }
                                 }
@@ -2456,6 +2749,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 }
                 WM_CANCELMODE | WM_CAPTURECHANGED => {
                     app.cancel_partition_drag();
+                    app.cancel_memo_drag();
                     if app.split_dragging {
                         app.split_dragging = false;
                         app.persist_layout()?;
@@ -2540,6 +2834,31 @@ mod tests {
     }
 
     #[test]
+    fn category_order_keeps_system_apps_folders_and_files_stable() {
+        let item = |name: &str, category| host::ShellItem {
+            parsing_name: name.into(),
+            display_name: name.into(),
+            file_path: None,
+            category,
+        };
+        let mut items = [
+            item("a.txt", host::ShellItemCategory::File),
+            item("Z folder", host::ShellItemCategory::Folder),
+            item("b.exe", host::ShellItemCategory::Executable),
+            item("This PC", host::ShellItemCategory::SystemShortcut),
+            item("Alpha.EXE", host::ShellItemCategory::Executable),
+        ];
+        items.sort_by(compare_shell_items);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["This PC", "Alpha.EXE", "b.exe", "Z folder", "a.txt"]
+        );
+    }
+
+    #[test]
     fn folder_items_include_files_and_subfolders_with_stable_names_and_paths() -> Result<()> {
         let directory = TestDirectory(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2565,11 +2884,11 @@ mod tests {
         assert_eq!(
             names,
             [
+                "资料夹",
                 "Alpha.txt",
                 "b.TXT",
                 "z-last.txt",
-                "中文 文件.txt",
-                "资料夹"
+                "中文 文件.txt"
             ]
         );
         for item in &items {

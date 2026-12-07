@@ -147,7 +147,7 @@ pub fn image_destination(viewport: Rect, width: f32, height: f32, mode: &str) ->
 #[cfg(windows)]
 mod canvas;
 #[cfg(windows)]
-pub use canvas::Canvas;
+pub use canvas::{Canvas, measure_wrapped_text_height};
 #[cfg(windows)]
 mod prepared;
 #[cfg(windows)]

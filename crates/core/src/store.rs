@@ -2,9 +2,15 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
-const SCHEMA_VERSION: i64 = 2;
+const MAX_BATCH_DATES: usize = 730;
+
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = include_str!("../../../db/schema.sql");
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +61,34 @@ pub struct Todo {
     pub content: String,
     pub is_done: bool,
     pub sort_order: i32,
+    #[serde(default)]
+    pub batch_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BatchRuleKind {
+    Dates(Vec<NaiveDate>),
+    /// ISO weekdays: Monday is 1, Sunday is 7.
+    Weekly(Vec<u8>),
+    /// Days absent from a month (such as February 31) are skipped.
+    Monthly(Vec<u8>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchTodoRule {
+    pub id: i64,
+    pub content: String,
+    pub kind: BatchRuleKind,
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CountdownEvent {
+    pub id: i64,
+    pub title: String,
+    pub target_date: NaiveDate,
+    pub sort_order: i32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,6 +115,7 @@ pub struct DaySummary {
     pub has_notes: bool,
     pub unfinished_todos: usize,
     pub completed_todos: usize,
+    pub schedule_override: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +186,8 @@ impl Store {
         let needs_hidden = old_partitions && !self.has_column("partitions", "hidden")?;
         let old_holidays =
             self.has_column("holidays", "year")? && !self.has_column("holidays", "source_year")?;
+        let needs_batch_id = self.has_column("calendar_memos", "id")?
+            && !self.has_column("calendar_memos", "batch_id")?;
         let transaction = self.connection.transaction()?;
         if old_holidays {
             transaction.execute_batch("ALTER TABLE holidays RENAME TO holidays_legacy;")?;
@@ -161,6 +198,14 @@ impl Store {
             )?;
         }
         transaction.execute_batch(SCHEMA)?;
+        if needs_batch_id {
+            transaction.execute_batch(
+                "ALTER TABLE calendar_memos ADD COLUMN batch_id INTEGER REFERENCES batch_todo_rules(id) ON DELETE SET NULL;",
+            )?;
+        }
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_calendar_memos_batch ON calendar_memos(batch_id);",
+        )?;
         if old_holidays {
             transaction.execute_batch(
                 "INSERT OR IGNORE INTO holiday_sources(year,status) SELECT DISTINCT year,'ready' FROM holidays_legacy;
@@ -229,8 +274,13 @@ impl Store {
 
     /// Removes references only. This never accesses the referenced filesystem entries.
     pub fn delete_partition(&self, id: i64) -> Result<()> {
-        self.connection
-            .execute("DELETE FROM partitions WHERE id=?1", [id])?;
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("DELETE FROM partitions WHERE id=?1", [id])?;
+        transaction.execute(
+            "DELETE FROM app_state WHERE key=?1",
+            [partition_custom_sort_key(id)],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -336,8 +386,52 @@ impl Store {
                 )?;
             }
         }
+        transaction.execute(
+            "INSERT INTO app_state(key,value) VALUES(?1,'1') ON CONFLICT(key) DO UPDATE SET value='1'",
+            [partition_custom_sort_key(partition_id)],
+        )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn is_partition_custom_sorted(&self, partition_id: i64) -> Result<bool> {
+        Ok(self
+            .get_state(&partition_custom_sort_key(partition_id))?
+            .as_deref()
+            == Some("1"))
+    }
+
+    pub fn set_partition_custom_sorted(&self, partition_id: i64, custom: bool) -> Result<()> {
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM partitions WHERE id=?1)",
+            [partition_id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "分区不存在");
+        self.set_state(
+            &partition_custom_sort_key(partition_id),
+            if custom { "1" } else { "0" },
+        )
+    }
+
+    /// Removes database references only, never any referenced filesystem entries.
+    pub fn delete_items_by_paths(&self, partition_id: i64, paths: &[String]) -> Result<usize> {
+        ensure!(
+            paths
+                .iter()
+                .all(|path| !path.is_empty() && !path.contains('\0')),
+            "条目路径无效"
+        );
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut deleted = 0;
+        for path in paths.iter().collect::<BTreeSet<_>>() {
+            deleted += transaction.execute(
+                "DELETE FROM partition_items WHERE partition_id=?1 AND file_path=?2",
+                params![partition_id, path],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(deleted)
     }
 
     pub fn delete_item(&self, id: i64) -> Result<()> {
@@ -375,7 +469,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        let mut query = self.connection.prepare("SELECT id,content,is_done,sort_order FROM calendar_memos WHERE date=?1 ORDER BY sort_order,id")?;
+        let mut query = self.connection.prepare("SELECT id,content,is_done,sort_order,batch_id FROM calendar_memos WHERE date=?1 ORDER BY sort_order,id")?;
         let todos = query
             .query_map([&date_text], |row| {
                 Ok(Todo {
@@ -384,6 +478,7 @@ impl Store {
                     content: row.get(1)?,
                     is_done: row.get(2)?,
                     sort_order: row.get(3)?,
+                    batch_id: row.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -410,10 +505,7 @@ impl Store {
     }
 
     pub fn add_todo(&self, date: NaiveDate, content: &str) -> Result<Todo> {
-        ensure!(
-            !content.trim().is_empty() && content.len() <= 65536,
-            "待办内容为空或过长"
-        );
+        validate_todo_content(content)?;
         let order: i32 = self.connection.query_row(
             "SELECT COALESCE(MAX(sort_order)+1,0) FROM calendar_memos WHERE date=?1",
             [date.to_string()],
@@ -429,15 +521,13 @@ impl Store {
             content: content.into(),
             is_done: false,
             sort_order: order,
+            batch_id: None,
         })
     }
 
     pub fn update_todo(&self, todo: &Todo) -> Result<()> {
-        ensure!(
-            !todo.content.trim().is_empty() && todo.content.len() <= 65536,
-            "待办内容为空或过长"
-        );
-        let count = self.connection.execute("UPDATE calendar_memos SET date=?2,content=?3,is_done=?4,sort_order=?5,updated_at=datetime('now') WHERE id=?1", params![todo.id,todo.date.to_string(),todo.content,todo.is_done,todo.sort_order])?;
+        validate_todo_content(&todo.content)?;
+        let count = self.connection.execute("UPDATE calendar_memos SET date=?2,content=?3,is_done=?4,sort_order=?5,batch_id=?6,updated_at=datetime('now') WHERE id=?1", params![todo.id,todo.date.to_string(),todo.content,todo.is_done,todo.sort_order,todo.batch_id])?;
         ensure!(count == 1, "待办不存在");
         Ok(())
     }
@@ -445,6 +535,239 @@ impl Store {
     pub fn delete_todo(&self, id: i64) -> Result<()> {
         self.connection
             .execute("DELETE FROM calendar_memos WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn countdown_events(&self) -> Result<Vec<CountdownEvent>> {
+        let mut query = self.connection.prepare(
+            "SELECT id,title,target_date,sort_order FROM countdown_events ORDER BY sort_order,id",
+        )?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i32>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, title, target_date, sort_order)| {
+                Ok(CountdownEvent {
+                    id,
+                    title,
+                    target_date: parse_date(&target_date)?,
+                    sort_order,
+                })
+            })
+            .collect()
+    }
+
+    pub fn add_countdown(&self, title: &str, target_date: NaiveDate) -> Result<CountdownEvent> {
+        validate_countdown_title(title)?;
+        let sort_order: i32 = self.connection.query_row(
+            "SELECT COALESCE(MAX(sort_order)+1,0) FROM countdown_events",
+            [],
+            |row| row.get(0),
+        )?;
+        let title = title.trim().to_owned();
+        self.connection.execute(
+            "INSERT INTO countdown_events(title,target_date,sort_order) VALUES(?1,?2,?3)",
+            params![title, target_date.to_string(), sort_order],
+        )?;
+        Ok(CountdownEvent {
+            id: self.connection.last_insert_rowid(),
+            title,
+            target_date,
+            sort_order,
+        })
+    }
+
+    pub fn update_countdown(&self, event: &CountdownEvent) -> Result<()> {
+        validate_countdown_title(&event.title)?;
+        let changed = self.connection.execute(
+            "UPDATE countdown_events SET title=?2,target_date=?3,sort_order=?4 WHERE id=?1",
+            params![
+                event.id,
+                event.title.trim(),
+                event.target_date.to_string(),
+                event.sort_order
+            ],
+        )?;
+        ensure!(changed == 1, "倒计时不存在");
+        Ok(())
+    }
+
+    pub fn delete_countdown(&self, id: i64) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM countdown_events WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn batch_todo_rules(&self) -> Result<Vec<BatchTodoRule>> {
+        let mut query = self.connection.prepare(
+            "SELECT id,content,kind_json,start_date,end_date FROM batch_todo_rules ORDER BY id",
+        )?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(id, content, kind, start, end)| {
+                Ok(BatchTodoRule {
+                    id,
+                    content,
+                    kind: serde_json::from_str(&kind).context("批量待办规则无效")?,
+                    start_date: parse_date(&start)?,
+                    end_date: parse_date(&end)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn batch_todo_rule(&self, id: i64) -> Result<Option<BatchTodoRule>> {
+        Ok(self
+            .batch_todo_rules()?
+            .into_iter()
+            .find(|rule| rule.id == id))
+    }
+
+    /// Replace only unfinished generated instances. Completed history (including content) is immutable here.
+    /// Returns the saved rule and the number of newly generated unfinished instances.
+    pub fn save_batch_todo_rule(
+        &self,
+        id: Option<i64>,
+        content: &str,
+        kind: &BatchRuleKind,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<(BatchTodoRule, usize)> {
+        validate_todo_content(content)?;
+        let kind = normalize_batch_kind(kind)?;
+        let dates = expand_batch_dates(&kind, start_date, end_date)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let id = if let Some(id) = id {
+            let changed = transaction.execute(
+                "UPDATE batch_todo_rules SET content=?2,kind_json=?3,start_date=?4,end_date=?5,updated_at=datetime('now') WHERE id=?1",
+                params![id, content, serde_json::to_string(&kind)?, start_date.to_string(), end_date.to_string()],
+            )?;
+            ensure!(changed == 1, "批量待办规则不存在");
+            transaction.execute(
+                "DELETE FROM calendar_memos WHERE batch_id=?1 AND is_done=0",
+                [id],
+            )?;
+            transaction.execute(
+                "UPDATE calendar_memos SET batch_id=NULL WHERE batch_id=?1 AND is_done=1",
+                [id],
+            )?;
+            id
+        } else {
+            transaction.execute(
+                "INSERT INTO batch_todo_rules(content,kind_json,start_date,end_date) VALUES(?1,?2,?3,?4)",
+                params![content, serde_json::to_string(&kind)?, start_date.to_string(), end_date.to_string()],
+            )?;
+            transaction.last_insert_rowid()
+        };
+        let mut generated = 0;
+        for date in dates {
+            let date = date.to_string();
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM calendar_memos WHERE date=?1 AND content=?2)",
+                params![date, content],
+                |row| row.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            transaction.execute(
+                "INSERT INTO calendar_memos(date,content,sort_order,batch_id) VALUES(?1,?2,(SELECT COALESCE(MAX(sort_order)+1,0) FROM calendar_memos WHERE date=?1),?3)",
+                params![date, content, id],
+            )?;
+            generated += 1;
+        }
+        transaction.commit()?;
+        Ok((
+            BatchTodoRule {
+                id,
+                content: content.into(),
+                kind,
+                start_date,
+                end_date,
+            },
+            generated,
+        ))
+    }
+
+    /// Removing a rule never removes completed instances. Kept instances become independent todos.
+    pub fn delete_batch_todo_rule(&self, id: i64, delete_unfinished_todos: bool) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        if delete_unfinished_todos {
+            transaction.execute(
+                "DELETE FROM calendar_memos WHERE batch_id=?1 AND is_done=0",
+                [id],
+            )?;
+        }
+        // Explicit detachment also protects databases migrated from older schemas.
+        transaction.execute(
+            "UPDATE calendar_memos SET batch_id=NULL WHERE batch_id=?1",
+            [id],
+        )?;
+        transaction.execute("DELETE FROM batch_todo_rules WHERE id=?1", [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn schedule_overrides_in_range(
+        &self,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, bool>> {
+        ensure!(start <= end, "日期范围无效");
+        let mut query = self.connection.prepare(
+            "SELECT date,is_off_day FROM schedule_overrides WHERE date BETWEEN ?1 AND ?2 ORDER BY date",
+        )?;
+        let rows = query
+            .query_map(params![start.to_string(), end.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(date, is_off)| Ok((parse_date(&date)?, is_off)))
+            .collect()
+    }
+
+    pub fn set_schedule_override(&self, date: NaiveDate, is_off_day: Option<bool>) -> Result<()> {
+        if let Some(is_off_day) = is_off_day {
+            self.connection.execute(
+                "INSERT INTO schedule_overrides(date,is_off_day) VALUES(?1,?2) ON CONFLICT(date) DO UPDATE SET is_off_day=excluded.is_off_day",
+                params![date.to_string(), is_off_day],
+            )?;
+        } else {
+            self.connection.execute(
+                "DELETE FROM schedule_overrides WHERE date=?1",
+                [date.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_month_schedule_overrides(&self, year: i32, month: u32) -> Result<()> {
+        let first = NaiveDate::from_ymd_opt(year, month, 1).context("月份无效")?;
+        let next = first
+            .checked_add_months(chrono::Months::new(1))
+            .context("月份超出支持范围")?;
+        self.connection.execute(
+            "DELETE FROM schedule_overrides WHERE date>=?1 AND date<?2",
+            params![first.to_string(), next.to_string()],
+        )?;
         Ok(())
     }
 
@@ -465,12 +788,13 @@ impl Store {
         Ok(self.connection.query_row("SELECT name,is_off_day,source_year FROM holidays WHERE date=?1 ORDER BY source_year DESC LIMIT 1", [date.to_string()], |row| Ok(HolidayDay {date,name:row.get(0)?,is_off_day:row.get(1)?,source_year:row.get(2)?})).optional()?)
     }
 
-    /// Four range queries avoid one database request per visible calendar cell.
+    /// Five range queries avoid one database request per visible calendar cell.
     pub fn day_summaries(
         &self,
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<BTreeMap<NaiveDate, DaySummary>> {
+        ensure!(start <= end, "日期范围无效");
         let mut result = BTreeMap::<NaiveDate, DaySummary>::new();
         let bounds = [start.to_string(), end.to_string()];
         let mut colors = self
@@ -522,6 +846,9 @@ impl Store {
                 is_off_day,
                 source_year,
             });
+        }
+        for (date, is_off_day) in self.schedule_overrides_in_range(start, end)? {
+            result.entry(date).or_default().schedule_override = Some(is_off_day);
         }
         Ok(result)
     }
@@ -677,6 +1004,24 @@ impl Store {
             )?;
             ensure!(exists, "不是 bizhi 数据备份：缺少 {table}");
         }
+        if version >= 3 {
+            for table in ["batch_todo_rules", "countdown_events", "schedule_overrides"] {
+                let exists: bool = imported.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )?;
+                ensure!(exists, "不是完整的 bizhi v3 数据备份：缺少 {table}");
+            }
+            let mut columns = imported.prepare("PRAGMA table_info(calendar_memos)")?;
+            let names = columns
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(
+                names.iter().any(|name| name == "batch_id"),
+                "不是完整的 bizhi v3 数据备份：缺少 batch_id"
+            );
+        }
         // Migrate an in-memory copy first, so malformed or incompatible backups leave live data untouched.
         let mut staging = Connection::open_in_memory()?;
         {
@@ -704,16 +1049,39 @@ impl Store {
                 "备份中的项目引用无效"
             );
         }
+        let mut batch_references = self
+            .connection
+            .prepare("PRAGMA foreign_key_list(calendar_memos)")?;
+        let references = batch_references
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(
+            references.iter().any(|(table, from, to, on_delete)| {
+                table == "batch_todo_rules"
+                    && from == "batch_id"
+                    && to == "id"
+                    && on_delete == "SET NULL"
+            }),
+            "备份中的批量待办外键结构无效"
+        );
         let mut foreign_keys = self.connection.prepare("PRAGMA foreign_key_check")?;
         ensure!(
             foreign_keys.query([])?.next()?.is_none(),
-            "备份存在无效的分区或节假日引用"
+            "备份存在无效的分区、节假日或批量待办引用"
         );
         for table in [
             "calendar_memos",
             "calendar_notes",
             "calendar_colors",
             "holidays",
+            "schedule_overrides",
         ] {
             let mut statement = self
                 .connection
@@ -728,10 +1096,141 @@ impl Store {
         for row in statement.query_map([], |row| row.get::<_, String>(0))? {
             ensure!(valid_color(&row?), "备份中存在无效的日期颜色");
         }
-        let invalid:i64=self.connection.query_row("SELECT (SELECT COUNT(*) FROM calendar_memos WHERE is_done NOT IN(0,1))+(SELECT COUNT(*) FROM holidays WHERE is_off_day NOT IN(0,1))",[],|row|row.get(0))?;
+        let invalid: i64 = self.connection.query_row(
+            "SELECT (SELECT COUNT(*) FROM calendar_memos WHERE is_done NOT IN(0,1))
+                +(SELECT COUNT(*) FROM holidays WHERE is_off_day NOT IN(0,1))
+                +(SELECT COUNT(*) FROM schedule_overrides WHERE is_off_day NOT IN(0,1))
+                +(SELECT COUNT(*) FROM partitions WHERE collapsed NOT IN(0,1) OR hidden NOT IN(0,1))",
+            [], |row| row.get(0),
+        )?;
         ensure!(invalid == 0, "备份中存在无效的布尔值");
+        let orphaned: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM calendar_memos memo LEFT JOIN batch_todo_rules rule ON memo.batch_id=rule.id WHERE memo.batch_id IS NOT NULL AND rule.id IS NULL",
+            [], |row| row.get(0),
+        )?;
+        ensure!(orphaned == 0, "备份中存在无效的批量待办引用");
+        for event in self.countdown_events()? {
+            validate_countdown_title(&event.title)?;
+        }
+        for rule in self.batch_todo_rules()? {
+            validate_todo_content(&rule.content)?;
+            expand_batch_dates(&rule.kind, rule.start_date, rule.end_date)?;
+        }
+        let mut statement = self
+            .connection
+            .prepare("SELECT content FROM calendar_memos")?;
+        for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+            validate_todo_content(&row?)?;
+        }
         Ok(())
     }
+}
+
+fn partition_custom_sort_key(partition_id: i64) -> String {
+    format!("partition_custom_sort:{partition_id}")
+}
+
+fn validate_todo_content(content: &str) -> Result<()> {
+    ensure!(
+        !content.trim().is_empty() && content.len() <= 65536 && !content.contains('\0'),
+        "待办内容为空、包含空字符或过长"
+    );
+    Ok(())
+}
+
+fn validate_countdown_title(title: &str) -> Result<()> {
+    ensure!(
+        !title.trim().is_empty() && title.chars().count() <= 500 && !title.contains('\0'),
+        "倒计时名称需要 1 到 500 个字符，且不能包含空字符"
+    );
+    Ok(())
+}
+
+fn normalize_batch_kind(kind: &BatchRuleKind) -> Result<BatchRuleKind> {
+    Ok(match kind {
+        BatchRuleKind::Dates(dates) => {
+            ensure!(!dates.is_empty(), "请选择至少一个日期");
+            BatchRuleKind::Dates(
+                dates
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        BatchRuleKind::Weekly(days) => {
+            ensure!(
+                !days.is_empty() && days.iter().all(|day| (1..=7).contains(day)),
+                "每周规则需要选择 1 到 7 的星期"
+            );
+            BatchRuleKind::Weekly(
+                days.iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        BatchRuleKind::Monthly(days) => {
+            ensure!(
+                !days.is_empty() && days.iter().all(|day| (1..=31).contains(day)),
+                "每月规则需要选择 1 到 31 的日期"
+            );
+            BatchRuleKind::Monthly(
+                days.iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        }
+    })
+}
+
+/// Expand inclusively, returning distinct chronological dates, with at most 730 instances.
+/// Invalid calendar days in monthly rules are naturally skipped, never moved to another date.
+pub fn expand_batch_dates(
+    kind: &BatchRuleKind,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<NaiveDate>> {
+    ensure!(start <= end, "批量待办起始日期不能晚于结束日期");
+    let kind = normalize_batch_kind(kind)?;
+    if let BatchRuleKind::Dates(dates) = kind {
+        ensure!(
+            dates.len() <= MAX_BATCH_DATES,
+            "每条批量规则最多生成 730 个待办"
+        );
+        ensure!(
+            dates.iter().all(|date| (start..=end).contains(date)),
+            "指定日期超出批量规则范围"
+        );
+        return Ok(dates);
+    }
+    let mut dates = Vec::new();
+    let mut date = start;
+    loop {
+        let matches = match &kind {
+            BatchRuleKind::Weekly(days) => {
+                days.contains(&(date.weekday().number_from_monday() as u8))
+            }
+            BatchRuleKind::Monthly(days) => days.contains(&(date.day() as u8)),
+            BatchRuleKind::Dates(_) => unreachable!(),
+        };
+        if matches {
+            ensure!(
+                dates.len() < MAX_BATCH_DATES,
+                "每条批量规则最多生成 730 个待办"
+            );
+            dates.push(date);
+        }
+        if date == end {
+            break;
+        }
+        date = date.succ_opt().context("批量待办日期超出支持范围")?;
+    }
+    Ok(dates)
 }
 
 pub fn valid_color(color: &str) -> bool {
@@ -830,6 +1329,316 @@ mod tests {
         assert_eq!(store.items(group.id).unwrap()[0].parsing_name, name);
         store.delete_partition(group.id).unwrap();
         assert!(store.all_items().unwrap().is_empty());
+    }
+
+    #[test]
+    fn countdown_crud_keeps_order_and_validates_titles() {
+        let store = Store::open_memory().unwrap();
+        let first = store
+            .add_countdown("  项目截止  ", date("2026-12-31"))
+            .unwrap();
+        let mut second = store.add_countdown("纪念日", date("2025-01-01")).unwrap();
+        assert_eq!(first.title, "项目截止");
+        assert_eq!((first.sort_order, second.sort_order), (0, 1));
+        second.sort_order = -1;
+        second.title = "新的名称".into();
+        second.target_date = date("2027-01-01");
+        store.update_countdown(&second).unwrap();
+        assert_eq!(
+            store.countdown_events().unwrap(),
+            vec![second.clone(), first.clone()]
+        );
+        store.delete_countdown(second.id).unwrap();
+        assert_eq!(store.countdown_events().unwrap(), vec![first]);
+        assert!(store.update_countdown(&second).is_err());
+        for title in [
+            "".to_owned(),
+            "  \t".to_owned(),
+            "x".repeat(501),
+            "a\0b".to_owned(),
+        ] {
+            assert!(store.add_countdown(&title, date("2026-01-01")).is_err());
+        }
+        assert!(
+            store
+                .add_countdown(&"纪".repeat(500), date("2026-01-01"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn batch_expansion_is_sorted_inclusive_and_skips_missing_month_days() {
+        let jan30 = date("2024-01-30");
+        let mar31 = date("2024-03-31");
+        assert_eq!(
+            expand_batch_dates(
+                &BatchRuleKind::Dates(vec![mar31, jan30, jan30]),
+                jan30,
+                mar31
+            )
+            .unwrap(),
+            vec![jan30, mar31]
+        );
+        assert_eq!(
+            expand_batch_dates(&BatchRuleKind::Monthly(vec![31, 30, 29, 31]), jan30, mar31)
+                .unwrap(),
+            [
+                "2024-01-30",
+                "2024-01-31",
+                "2024-02-29",
+                "2024-03-29",
+                "2024-03-30",
+                "2024-03-31"
+            ]
+            .map(date)
+        );
+        assert_eq!(
+            expand_batch_dates(
+                &BatchRuleKind::Monthly(vec![31]),
+                date("2026-02-01"),
+                date("2026-02-28")
+            )
+            .unwrap(),
+            Vec::<NaiveDate>::new()
+        );
+        assert_eq!(
+            expand_batch_dates(
+                &BatchRuleKind::Weekly(vec![7, 1, 1]),
+                date("2025-12-28"),
+                date("2026-01-05")
+            )
+            .unwrap(),
+            ["2025-12-28", "2025-12-29", "2026-01-04", "2026-01-05"].map(date)
+        );
+        assert!(
+            expand_batch_dates(
+                &BatchRuleKind::Dates(vec![jan30]),
+                date("2024-02-01"),
+                mar31
+            )
+            .is_err()
+        );
+        assert!(expand_batch_dates(&BatchRuleKind::Dates(vec![]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Weekly(vec![]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Weekly(vec![0]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Weekly(vec![8]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Monthly(vec![]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Monthly(vec![32]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Monthly(vec![0]), jan30, mar31).is_err());
+        assert!(expand_batch_dates(&BatchRuleKind::Weekly(vec![1]), mar31, jan30).is_err());
+        let all_days = BatchRuleKind::Weekly((1..=7).collect());
+        assert_eq!(
+            expand_batch_dates(&all_days, jan30, jan30 + chrono::Duration::days(729))
+                .unwrap()
+                .len(),
+            730
+        );
+        assert!(expand_batch_dates(&all_days, jan30, jan30 + chrono::Duration::days(730)).is_err());
+        let too_many = (0..731)
+            .map(|day| jan30 + chrono::Duration::days(day))
+            .collect();
+        assert!(
+            expand_batch_dates(
+                &BatchRuleKind::Dates(too_many),
+                jan30,
+                jan30 + chrono::Duration::days(730)
+            )
+            .is_err()
+        );
+        // A huge but otherwise valid range fails at the instance cap instead of scanning it all.
+        assert!(
+            expand_batch_dates(
+                &BatchRuleKind::Monthly(vec![31]),
+                NaiveDate::MIN,
+                NaiveDate::MAX
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_rule_updates_preserve_completed_history_and_skip_all_duplicate_todos() {
+        let store = Store::open_memory().unwrap();
+        let first = date("2026-12-01");
+        let second = date("2026-12-02");
+        let third = date("2026-12-03");
+        let manual = store.add_todo(first, "例行检查").unwrap();
+        let dates = BatchRuleKind::Dates(vec![third, second, first, third]);
+        let (rule, generated) = store
+            .save_batch_todo_rule(None, "例行检查", &dates, first, third)
+            .unwrap();
+        assert_eq!(generated, 2);
+        assert_eq!(rule.kind, BatchRuleKind::Dates(vec![first, second, third]));
+        assert_eq!(store.batch_todo_rule(rule.id).unwrap(), Some(rule.clone()));
+        let mut done = store.day(second).unwrap().todos.remove(0);
+        assert_eq!(done.batch_id, Some(rule.id));
+        done.is_done = true;
+        store.update_todo(&done).unwrap();
+        let (_, regenerated) = store
+            .save_batch_todo_rule(Some(rule.id), "例行检查", &dates, first, third)
+            .unwrap();
+        assert_eq!(regenerated, 1);
+        let historical = store.day(second).unwrap().todos.remove(0);
+        assert_eq!(historical.id, done.id);
+        assert!(historical.is_done);
+        assert_eq!(historical.batch_id, None);
+        assert_eq!(store.day(first).unwrap().todos[0].id, manual.id);
+        let (_, changed) = store
+            .save_batch_todo_rule(Some(rule.id), "新的内容", &dates, first, third)
+            .unwrap();
+        assert_eq!(changed, 3);
+        assert_eq!(
+            store
+                .day(second)
+                .unwrap()
+                .todos
+                .iter()
+                .filter(|todo| todo.is_done)
+                .count(),
+            1
+        );
+        assert_eq!(store.day(second).unwrap().todos[0].content, "例行检查");
+        store.delete_batch_todo_rule(rule.id, true).unwrap();
+        assert!(store.batch_todo_rules().unwrap().is_empty());
+        assert_eq!(store.day(first).unwrap().todos.len(), 1);
+        assert_eq!(store.day(second).unwrap().todos.len(), 1);
+        assert!(store.day(third).unwrap().todos.is_empty());
+        assert_eq!(
+            store.day_summaries(first, third).unwrap()[&second].completed_todos,
+            1
+        );
+    }
+
+    #[test]
+    fn batch_rule_delete_keep_detaches_and_invalid_edits_are_atomic() {
+        let store = Store::open_memory().unwrap();
+        let day = date("2026-12-07");
+        let (rule, count) = store
+            .save_batch_todo_rule(None, "任务", &BatchRuleKind::Weekly(vec![1]), day, day)
+            .unwrap();
+        assert_eq!(count, 1);
+        for (content, kind, start, end) in [
+            ("", BatchRuleKind::Weekly(vec![1]), day, day),
+            ("任务", BatchRuleKind::Weekly(vec![9]), day, day),
+            (
+                "任务",
+                BatchRuleKind::Weekly(vec![1]),
+                day,
+                day.pred_opt().unwrap(),
+            ),
+        ] {
+            assert!(
+                store
+                    .save_batch_todo_rule(Some(rule.id), content, &kind, start, end)
+                    .is_err()
+            );
+            assert_eq!(store.batch_todo_rule(rule.id).unwrap(), Some(rule.clone()));
+            assert_eq!(store.day(day).unwrap().todos.len(), 1);
+        }
+        assert!(
+            store
+                .save_batch_todo_rule(
+                    Some(999),
+                    "任务",
+                    &BatchRuleKind::Dates(vec![day]),
+                    day,
+                    day
+                )
+                .is_err()
+        );
+        let mut bad_todo = store.day(day).unwrap().todos.remove(0);
+        bad_todo.batch_id = Some(999);
+        assert!(store.update_todo(&bad_todo).is_err());
+        store.delete_batch_todo_rule(rule.id, false).unwrap();
+        let todo = store.day(day).unwrap().todos.remove(0);
+        assert_eq!(todo.batch_id, None);
+        assert!(!todo.is_done);
+        assert!(store.batch_todo_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn schedule_overrides_range_summary_and_month_clear_are_isolated() {
+        let store = Store::open_memory().unwrap();
+        let before = date("2023-12-31");
+        let january = date("2024-01-01");
+        let leap = date("2024-02-29");
+        let after = date("2024-03-01");
+        for (day, value) in [
+            (before, false),
+            (january, true),
+            (leap, false),
+            (after, true),
+        ] {
+            store.set_schedule_override(day, Some(value)).unwrap();
+        }
+        let range = store.schedule_overrides_in_range(january, leap).unwrap();
+        assert_eq!(range, BTreeMap::from([(january, true), (leap, false)]));
+        let summaries = store.day_summaries(january, leap).unwrap();
+        assert_eq!(summaries[&january].schedule_override, Some(true));
+        assert_eq!(summaries[&leap].schedule_override, Some(false));
+        store.set_schedule_override(january, Some(false)).unwrap();
+        assert_eq!(
+            store.day_summaries(january, january).unwrap()[&january].schedule_override,
+            Some(false)
+        );
+        store.clear_month_schedule_overrides(2024, 2).unwrap();
+        assert_eq!(
+            store.schedule_overrides_in_range(before, after).unwrap(),
+            BTreeMap::from([(before, false), (january, false), (after, true)])
+        );
+        store.set_schedule_override(january, None).unwrap();
+        assert!(store.day_summaries(january, leap).unwrap().is_empty());
+        assert!(store.clear_month_schedule_overrides(2024, 0).is_err());
+        assert!(store.clear_month_schedule_overrides(2024, 13).is_err());
+        assert!(store.schedule_overrides_in_range(after, before).is_err());
+        assert!(store.day_summaries(after, before).is_err());
+    }
+
+    #[test]
+    fn partition_custom_sort_and_path_deletion_are_scoped_and_persisted() {
+        let store = Store::open_memory().unwrap();
+        let a = store
+            .add_partition("A", PartitionKind::Virtual, None)
+            .unwrap();
+        let b = store
+            .add_partition("B", PartitionKind::Virtual, None)
+            .unwrap();
+        assert!(!store.is_partition_custom_sorted(a.id).unwrap());
+        store.add_item(a.id, "C:\\reference.txt", None).unwrap();
+        store.add_item(b.id, "C:\\reference.txt", None).unwrap();
+        store.add_item(a.id, "C:\\other.txt", None).unwrap();
+        let duplicate_order = vec![("same".into(), "a".into()), ("same".into(), "b".into())];
+        assert!(store.reorder_items(a.id, &duplicate_order).is_err());
+        assert!(!store.is_partition_custom_sorted(a.id).unwrap());
+        store
+            .reorder_items(a.id, &[("C:\\other.txt".into(), "Other".into())])
+            .unwrap();
+        assert!(store.is_partition_custom_sorted(a.id).unwrap());
+        assert!(!store.is_partition_custom_sorted(b.id).unwrap());
+        store.set_partition_custom_sorted(a.id, false).unwrap();
+        assert!(!store.is_partition_custom_sorted(a.id).unwrap());
+        assert!(store.set_partition_custom_sorted(999, true).is_err());
+        assert_eq!(
+            store
+                .delete_items_by_paths(
+                    a.id,
+                    &[
+                        "C:\\reference.txt".into(),
+                        "C:\\reference.txt".into(),
+                        "missing".into()
+                    ]
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.items(a.id).unwrap().len(), 1);
+        assert_eq!(store.items(b.id).unwrap().len(), 1);
+        assert_eq!(store.delete_items_by_paths(a.id, &[]).unwrap(), 0);
+        assert!(store.delete_items_by_paths(a.id, &["".into()]).is_err());
+        store.set_partition_custom_sorted(a.id, true).unwrap();
+        store.delete_partition(a.id).unwrap();
+        assert!(!store.is_partition_custom_sorted(a.id).unwrap());
+        assert_eq!(store.items(b.id).unwrap().len(), 1);
     }
 
     #[test]
@@ -1019,6 +1828,178 @@ mod tests {
             "元旦"
         );
         assert!(store.sync_status(2026).unwrap().is_some());
+    }
+
+    #[test]
+    fn v2_migration_preserves_all_data_and_adds_nullable_set_null_batch_reference() {
+        let connection = Connection::open_in_memory().unwrap();
+        let old_schema = SCHEMA.replace("\r\n", "\n").replace(
+            "    batch_id INTEGER REFERENCES batch_todo_rules(id) ON DELETE SET NULL,\n",
+            "",
+        );
+        connection.execute_batch(&old_schema).unwrap();
+        connection.execute_batch(
+            "DROP TABLE batch_todo_rules; DROP TABLE countdown_events; DROP TABLE schedule_overrides;
+             PRAGMA user_version=2;
+             INSERT INTO partitions(id,title,kind) VALUES(1,'旧分组','virtual');
+             INSERT INTO partition_items(partition_id,file_path) VALUES(1,'C:\\existing.txt');
+             INSERT INTO calendar_memos(id,date,content,is_done) VALUES(7,'2026-12-07','旧待办',1);
+             INSERT INTO calendar_notes(date,content) VALUES('2026-12-07','旧笔记');
+             INSERT INTO calendar_colors(date,color_hex) VALUES('2026-12-07','#123456');
+             INSERT INTO holiday_sources(year,status) VALUES(2026,'ready');
+             INSERT INTO holidays(source_year,date,name,is_off_day) VALUES(2026,'2026-12-07','旧节假日',1);",
+        ).unwrap();
+        let mut store = Store::from_connection(connection).unwrap();
+        let day = date("2026-12-07");
+        let data = store.day(day).unwrap();
+        assert_eq!(data.note, "旧笔记");
+        assert_eq!(data.color.as_deref(), Some("#123456"));
+        assert_eq!(data.holiday.unwrap().name, "旧节假日");
+        assert_eq!(data.todos[0].id, 7);
+        assert!(data.todos[0].is_done);
+        assert_eq!(data.todos[0].batch_id, None);
+        assert_eq!(store.partitions().unwrap()[0].title, "旧分组");
+        assert_eq!(
+            store.all_items().unwrap()[0].parsing_name,
+            "C:\\existing.txt"
+        );
+        assert_eq!(
+            store
+                .connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let mut foreign_keys = store
+            .connection
+            .prepare("PRAGMA foreign_key_list(calendar_memos)")
+            .unwrap();
+        let references = foreign_keys
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(references.contains(&(
+            "batch_todo_rules".into(),
+            "batch_id".into(),
+            "SET NULL".into()
+        )));
+        drop(foreign_keys);
+        let (rule, _) = store
+            .save_batch_todo_rule(None, "新批量", &BatchRuleKind::Dates(vec![day]), day, day)
+            .unwrap();
+        // The actual migrated FK, not just Store deletion code, protects completed history.
+        store
+            .connection
+            .execute("DELETE FROM batch_todo_rules WHERE id=?1", [rule.id])
+            .unwrap();
+        assert!(
+            store
+                .day(day)
+                .unwrap()
+                .todos
+                .iter()
+                .all(|todo| todo.batch_id.is_none())
+        );
+        store.migrate().unwrap();
+        assert_eq!(store.day(day).unwrap().todos.len(), 2);
+        store.validate_import().unwrap();
+    }
+
+    #[test]
+    fn backup_roundtrip_includes_countdowns_batches_schedule_and_custom_order() {
+        let directory = std::env::temp_dir().join(format!(
+            "bizhi-v3-backup-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut store = Store::open(&directory.join("live.db")).unwrap();
+        let day = date("2026-12-07");
+        let partition = store
+            .add_partition("排序", PartitionKind::Virtual, None)
+            .unwrap();
+        store
+            .reorder_items(
+                partition.id,
+                &[("C:\\reference.txt".into(), "Reference".into())],
+            )
+            .unwrap();
+        let countdown = store.add_countdown("发布", date("2026-12-31")).unwrap();
+        let (rule, _) = store
+            .save_batch_todo_rule(None, "检查", &BatchRuleKind::Dates(vec![day]), day, day)
+            .unwrap();
+        store.set_schedule_override(day, Some(false)).unwrap();
+        let backup = directory.join("backup.db");
+        store.backup_to(&backup).unwrap();
+        store.delete_countdown(countdown.id).unwrap();
+        store.delete_batch_todo_rule(rule.id, true).unwrap();
+        store.set_schedule_override(day, None).unwrap();
+        store
+            .set_partition_custom_sorted(partition.id, false)
+            .unwrap();
+        store.restore_from(&backup).unwrap();
+        assert_eq!(store.countdown_events().unwrap(), vec![countdown]);
+        assert_eq!(store.batch_todo_rules().unwrap(), vec![rule.clone()]);
+        assert_eq!(store.day(day).unwrap().todos[0].batch_id, Some(rule.id));
+        assert!(!store.schedule_overrides_in_range(day, day).unwrap()[&day]);
+        assert!(store.is_partition_custom_sorted(partition.id).unwrap());
+        assert_eq!(store.items(partition.id).unwrap().len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn malformed_v3_backups_never_replace_live_data() {
+        let directory = std::env::temp_dir().join(format!(
+            "bizhi-v3-invalid-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut store = Store::open(&directory.join("live.db")).unwrap();
+        let day = date("2026-12-07");
+        store.set_note(day, "必须保留").unwrap();
+        store.add_countdown("发布", day).unwrap();
+        store
+            .save_batch_todo_rule(None, "检查", &BatchRuleKind::Dates(vec![day]), day, day)
+            .unwrap();
+        store.set_schedule_override(day, Some(true)).unwrap();
+        for (index, sql) in [
+            "UPDATE countdown_events SET title=' '",
+            "UPDATE countdown_events SET target_date='2026-2-1'",
+            "UPDATE batch_todo_rules SET kind_json='not JSON'",
+            "UPDATE batch_todo_rules SET kind_json='{\"Weekly\":[9]}'",
+            "UPDATE batch_todo_rules SET content=''",
+            "UPDATE batch_todo_rules SET end_date='2026-01-01'",
+            "UPDATE calendar_memos SET batch_id=999",
+            "UPDATE calendar_memos SET content=''",
+            "UPDATE schedule_overrides SET is_off_day=2",
+            "UPDATE schedule_overrides SET date='2026-02-30'",
+            "DROP TABLE schedule_overrides",
+            "CREATE TABLE corrupt_memos AS SELECT * FROM calendar_memos; DROP TABLE calendar_memos; ALTER TABLE corrupt_memos RENAME TO calendar_memos;",
+        ].iter().enumerate() {
+            let path = directory.join(format!("invalid-{index}.db"));
+            store.backup_to(&path).unwrap();
+            let invalid = Connection::open(&path).unwrap();
+            invalid.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;").unwrap();
+            invalid.execute_batch(sql).unwrap();
+            drop(invalid);
+            assert!(store.restore_from(&path).is_err(), "accepted corrupt backup: {sql}");
+            assert_eq!(store.day(day).unwrap().note, "必须保留");
+            assert_eq!(store.countdown_events().unwrap()[0].title, "发布");
+            assert_eq!(store.batch_todo_rules().unwrap().len(), 1);
+            assert_eq!(store.day(day).unwrap().todos[0].content, "检查");
+            assert!(store.schedule_overrides_in_range(day, day).unwrap()[&day]);
+        }
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

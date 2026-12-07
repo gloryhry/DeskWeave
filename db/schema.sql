@@ -1,4 +1,4 @@
--- bizhi schema v2. Coordinates are logical DIPs relative to the primary work area.
+-- bizhi schema v3. Coordinates are logical DIPs relative to the primary work area.
 -- Connections also enable foreign_keys, WAL and a bounded busy timeout.
 PRAGMA foreign_keys = ON;
 
@@ -31,11 +31,34 @@ CREATE TABLE IF NOT EXISTS partition_items (
 );
 CREATE INDEX IF NOT EXISTS idx_partition_items_pid ON partition_items(partition_id);
 
+CREATE TABLE IF NOT EXISTS batch_todo_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content TEXT NOT NULL,
+    kind_json TEXT NOT NULL,
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS countdown_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS schedule_overrides (
+    date TEXT PRIMARY KEY,
+    is_off_day INTEGER NOT NULL CHECK (is_off_day IN (0,1))
+);
+
 CREATE TABLE IF NOT EXISTS calendar_memos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date TEXT NOT NULL,
     content TEXT NOT NULL,
     is_done INTEGER NOT NULL DEFAULT 0 CHECK (is_done IN (0,1)),
+    batch_id INTEGER REFERENCES batch_todo_rules(id) ON DELETE SET NULL,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))

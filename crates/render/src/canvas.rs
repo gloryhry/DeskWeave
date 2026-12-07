@@ -144,47 +144,88 @@ impl Graphics {
         if let Some(format) = self.formats.borrow().get(&key) {
             return Ok(format.clone());
         }
-        unsafe {
-            let weight = match style.weight {
-                FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
-                FontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
-                FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
-            };
-            let format = self.write.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                key.size_q4 as f32 / 4.0,
-                w!("zh-CN"),
-            )?;
-            format.SetWordWrapping(if style.wrap {
-                DWRITE_WORD_WRAPPING_WRAP
-            } else {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            })?;
-            let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
-            format.SetTrimming(
-                &DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    ..Default::default()
-                },
-                &ellipsis,
-            )?;
-            let mut formats = self.formats.borrow_mut();
-            let mut order = self.format_order.borrow_mut();
-            if formats.len() >= MAX_FORMAT_CACHE
-                && let Some(old) = order.pop_front()
-            {
-                formats.remove(&old);
-            }
-            formats.insert(key, format.clone());
-            order.push_back(key);
-            Ok(format)
+        let format = create_text_format(&self.write, key)?;
+        let mut formats = self.formats.borrow_mut();
+        let mut order = self.format_order.borrow_mut();
+        if formats.len() >= MAX_FORMAT_CACHE
+            && let Some(old) = order.pop_front()
+        {
+            formats.remove(&old);
         }
+        formats.insert(key, format.clone());
+        order.push_back(key);
+        Ok(format)
     }
+}
+
+fn create_text_format(write: &IDWriteFactory, key: FormatKey) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let weight = match key.weight {
+            FontWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+            FontWeight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+            FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+        };
+        let format = write.CreateTextFormat(
+            w!("Microsoft YaHei UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            key.size_q4 as f32 / 4.0,
+            w!("zh-CN"),
+        )?;
+        format.SetWordWrapping(if key.wrap {
+            DWRITE_WORD_WRAPPING_WRAP
+        } else {
+            DWRITE_WORD_WRAPPING_NO_WRAP
+        })?;
+        let ellipsis = write.CreateEllipsisTrimmingSign(&format)?;
+        format.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            },
+            &ellipsis,
+        )?;
+        Ok(format)
+    }
+}
+
+fn wrapped_text_height(
+    write: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+    style: TextStyle,
+) -> Result<f32> {
+    // A representative glyph keeps an empty task's row at one measured line.
+    let text = if text.is_empty() { "国" } else { text };
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let layout = write.CreateTextLayout(&utf16, format, max_width.max(1.0), 10_000.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        Ok(metrics.height.ceil().max(style.size * 1.25))
+    }
+}
+
+/// Measures wrapped text in DIPs without creating a canvas or graphics device.
+/// Empty text reserves one measured line; DirectWrite failures use a line-height fallback.
+pub fn measure_wrapped_text_height(text: &str, max_width: f32, style: TextStyle) -> f32 {
+    let measured = (|| -> Result<f32> {
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let format = create_text_format(
+            &write,
+            FormatKey {
+                size_q4: (style.size.clamp(6.0, 96.0) * 4.0).round() as u32,
+                weight: style.weight,
+                wrap: true,
+            },
+        )?;
+        wrapped_text_height(&write, &format, text, max_width, style)
+    })();
+    measured.unwrap_or(style.size * 1.25)
 }
 
 /// A GPU-backed transparent composition surface for one native HWND.
@@ -747,6 +788,21 @@ impl Canvas {
                 None,
             );
         }
+    }
+
+    /// Measures the full wrapped text height in DIPs, using this canvas's font cache.
+    /// Wrapping is enabled regardless of `style.wrap`; empty text reserves one line.
+    pub fn measure_text_height(&self, text: &str, max_width: f32, style: TextStyle) -> f32 {
+        let style = TextStyle {
+            wrap: true,
+            ..style
+        };
+        self.graphics
+            .format(style)
+            .and_then(|format| {
+                wrapped_text_height(&self.graphics.write, &format, text, max_width, style)
+            })
+            .unwrap_or(style.size * 1.25)
     }
 
     pub fn text(&mut self, text: &str, rect: Rect, size: f32, rgba: Color) {
@@ -1613,6 +1669,36 @@ pub(crate) fn average_luminance(rgba: &[u8]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_text_measurement_grows_for_narrow_rows() {
+        let text = "这是需要完整显示的日历任务，自动换行后应当增加行高。";
+        let style = TextStyle::new(14.0);
+        let wide = measure_wrapped_text_height(text, 2_000.0, style);
+        let narrow = measure_wrapped_text_height(text, 90.0, style);
+        assert!(wide >= style.size * 1.25);
+        assert!(narrow > wide * 2.0, "wide={wide}, narrow={narrow}");
+        assert_eq!(
+            narrow,
+            measure_wrapped_text_height(
+                text,
+                90.0,
+                TextStyle {
+                    wrap: true,
+                    ..style
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn empty_wrapped_text_reserves_one_measured_line() {
+        let style = TextStyle::new(18.0);
+        let empty = measure_wrapped_text_height("", 200.0, style);
+        assert_eq!(empty, measure_wrapped_text_height("国", 200.0, style));
+        assert!(empty >= style.size * 1.25);
+        assert!(empty.is_finite());
+    }
 
     fn icon_pixels(width: u32, height: u32, bounds: (u32, u32, u32, u32)) -> Vec<u8> {
         let mut pixels = vec![0; width as usize * height as usize * 4];

@@ -19,6 +19,8 @@ pub struct DesktopZones {
     pub splitter: Rect,
     pub calendar_month: Rect,
     pub calendar_year: Rect,
+    pub countdown_collapsed: Rect,
+    pub countdown_expanded: Rect,
 }
 
 impl DesktopZones {
@@ -43,16 +45,30 @@ impl DesktopZones {
         let available_right = (right - (workspace_right + SPLIT_GAP)).max(min_cal_w);
         let month_w = available_right.min(440.0);
         let year_w = available_right.min(480.0);
+        let available_h = (bottom - OUTER_MARGIN).max(0.0);
+        let collapsed_h = COLLAPSED_H.min(available_h);
+        let month_max_h = (available_h - collapsed_h - PART_GAP).max(0.0);
+        let month_bottom = OUTER_MARGIN + month_max_h.min(404.0);
+        let countdown_top = (month_bottom + PART_GAP)
+            .min(bottom - collapsed_h)
+            .max(OUTER_MARGIN);
         Self {
             workspace,
             splitter,
-            calendar_month: Rect::new(
-                right - month_w,
-                OUTER_MARGIN,
-                right,
-                OUTER_MARGIN + (work_h - 64.0).clamp(0.0, 404.0),
-            ),
+            calendar_month: Rect::new(right - month_w, OUTER_MARGIN, right, month_bottom),
             calendar_year: Rect::new(right - year_w, OUTER_MARGIN, right, bottom),
+            countdown_collapsed: Rect::new(
+                right - month_w,
+                countdown_top,
+                right,
+                countdown_top + collapsed_h,
+            ),
+            countdown_expanded: Rect::new(
+                right - month_w,
+                countdown_top,
+                right,
+                bottom.max(countdown_top + collapsed_h),
+            ),
         }
     }
 }
@@ -802,16 +818,21 @@ pub fn scroll_from_thumb_y(track: Rect, thumb_h: f32, thumb_top: f32, max_scroll
 }
 
 /// Position a memo near its calendar, keeping it inside the monitor work area.
-pub fn compute_memo_rect(cal_screen: Rect, work_screen: Rect, target_h: f32) -> Rect {
-    let width = cal_screen
-        .width()
-        .clamp(180.0_f32.min(work_screen.width()), work_screen.width());
+pub fn compute_memo_rect(
+    cal_screen: Rect,
+    occupied_below: Option<Rect>,
+    work_screen: Rect,
+    target_w: f32,
+    target_h: f32,
+) -> Rect {
+    let width = finite(target_w, cal_screen.width())
+        .clamp(240.0_f32.min(work_screen.width()), work_screen.width());
     let height =
-        finite(target_h, 320.0).clamp(120.0_f32.min(work_screen.height()), work_screen.height());
+        finite(target_h, 390.0).clamp(260.0_f32.min(work_screen.height()), work_screen.height());
     let gap = 12.0;
-    let below = cal_screen.bottom + gap;
+    let below = occupied_below.map_or(cal_screen.bottom, |r| r.bottom) + gap;
     let (preferred_left, preferred_top) = if below + height <= work_screen.bottom {
-        (cal_screen.left, below)
+        (cal_screen.right - width, below)
     } else {
         (cal_screen.left - gap - width, cal_screen.top)
     };
@@ -1309,7 +1330,10 @@ mod tests {
     #[test]
     fn short_monitor_bounds_calendar_height() {
         let z = DesktopZones::compute(1024.0, 420.0, 0.68);
-        assert_eq!(z.calendar_month.bottom, 388.0);
+        assert_eq!(z.calendar_month.bottom, 326.0);
+        assert_eq!(z.countdown_collapsed.height(), COLLAPSED_H);
+        assert_eq!(z.countdown_collapsed.bottom, 388.0);
+        assert_eq!(z.countdown_expanded.bottom, 388.0);
         assert_eq!(z.calendar_year.bottom, 388.0);
     }
 
@@ -1547,20 +1571,56 @@ mod tests {
         let work = Rect::new(-1920.0, -100.0, 0.0, 980.0);
         let cal = Rect::new(-460.0, -68.0, -32.0, 336.0);
         assert_eq!(
-            compute_memo_rect(cal, work, 320.0),
+            compute_memo_rect(cal, None, work, cal.width(), 320.0),
             Rect::new(-460.0, 348.0, -32.0, 668.0)
         );
         let low_cal = Rect::new(-460.0, 700.0, -32.0, 900.0);
-        let memo = compute_memo_rect(low_cal, work, 320.0);
+        let memo = compute_memo_rect(low_cal, None, work, low_cal.width(), 320.0);
         assert_eq!(memo.left, -900.0);
         assert_eq!(memo.top, 660.0);
         assert_eq!(memo.bottom, 980.0);
     }
 
     #[test]
+    fn countdown_zones_and_custom_memo_size_avoid_occupied_space() {
+        let zones = DesktopZones::compute(1920.0, 1080.0, 0.68);
+        assert_eq!(zones.countdown_collapsed.height(), COLLAPSED_H);
+        assert_eq!(
+            zones.countdown_collapsed.top,
+            zones.calendar_month.bottom + PART_GAP
+        );
+        assert_eq!(zones.countdown_expanded.bottom, 1048.0);
+        let work = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let below = compute_memo_rect(
+            zones.calendar_month,
+            Some(zones.countdown_collapsed),
+            work,
+            500.0,
+            300.0,
+        );
+        assert_eq!(below.width(), 500.0);
+        assert!(below.top > zones.countdown_collapsed.bottom);
+        let beside = compute_memo_rect(
+            zones.calendar_month,
+            Some(zones.countdown_expanded),
+            work,
+            500.0,
+            300.0,
+        );
+        assert!(beside.right < zones.calendar_month.left);
+        assert_eq!(beside.height(), 300.0);
+    }
+
+    #[test]
     fn oversized_memo_stays_in_work_area() {
         let work = Rect::new(100.0, 200.0, 600.0, 500.0);
-        let memo = compute_memo_rect(Rect::new(550.0, 220.0, 1000.0, 450.0), work, 2000.0);
+        let memo = compute_memo_rect(
+            Rect::new(550.0, 220.0, 1000.0, 450.0),
+            None,
+            work,
+            900.0,
+            2000.0,
+        );
         assert_eq!(memo.top, 200.0);
         assert_eq!(memo.bottom, 500.0);
         assert!(memo.right <= 600.0);

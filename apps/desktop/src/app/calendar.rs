@@ -304,11 +304,11 @@ impl App {
             if hovered {
                 c.round_rect(cell, radius, theme.hover_fill);
             }
-            if let Some(holiday) = &day.holiday {
+            if let Some(badge) = day.badge {
                 c.round_rect(
                     cell,
                     radius,
-                    if holiday.is_off_day {
+                    if badge == DayBadgeKind::Off {
                         theme.holiday_off_bg
                     } else {
                         theme.holiday_work_bg
@@ -350,7 +350,7 @@ impl App {
                     theme.selected_border,
                 );
             }
-            let weekend = day.date.weekday().number_from_monday() >= 6;
+            let weekend = day.is_rest_day;
             let ink = if day.is_today {
                 theme.today_text
             } else if !day.in_month {
@@ -407,8 +407,8 @@ impl App {
                     },
                 );
             }
-            if let Some(holiday) = &day.holiday {
-                let badge = if holiday.is_off_day {
+            if let Some(kind) = day.badge {
+                let badge = if kind == DayBadgeKind::Off {
                     theme.holiday_off_badge
                 } else {
                     theme.holiday_work_badge
@@ -425,7 +425,11 @@ impl App {
                     );
                     c.round_rect(badge_r, 3.0, badge);
                     c.text_styled(
-                        if holiday.is_off_day { "休" } else { "班" },
+                        if kind == DayBadgeKind::Off {
+                            "休"
+                        } else {
+                            "班"
+                        },
                         badge_r,
                         TextStyle {
                             size: 8.0,
@@ -571,6 +575,9 @@ mod tests {
             lunar: String::new(),
             solar_term: String::new(),
             holiday: None,
+            is_rest_day: false,
+            badge: None,
+            schedule_override: None,
             color: None,
             has_notes: false,
             unfinished_todos: 0,

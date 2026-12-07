@@ -1,7 +1,7 @@
 use crate::{wide, HostResult};
 use std::{
     cell::RefCell,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 use windows::{
     core::{Interface, PCSTR, PCWSTR, PWSTR},
@@ -10,7 +10,10 @@ use windows::{
         Graphics::Gdi::{CreateBitmap, DeleteObject, GetObjectW, BITMAP, HBITMAP},
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::{
-            Com::{CoCreateInstance, CoTaskMemFree, IServiceProvider, CLSCTX_LOCAL_SERVER},
+            Com::{
+                CoCreateInstance, CoTaskMemFree, IPersistFile, IServiceProvider,
+                CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, STGM_READ,
+            },
             Variant::VARIANT,
         },
         UI::{
@@ -23,11 +26,123 @@ use windows::{
     },
 };
 
+/// Default arrangement order for desktop and container items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShellItemCategory {
+    SystemShortcut,
+    Executable,
+    Folder,
+    File,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellItem {
     pub parsing_name: String,
     pub display_name: String,
     pub file_path: Option<PathBuf>,
+    pub category: ShellItemCategory,
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
+
+fn executable_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            [
+                "exe",
+                "com",
+                "bat",
+                "cmd",
+                "msi",
+                "ps1",
+                "vbs",
+                "msc",
+                "appref-ms",
+                "url",
+                "cpl",
+            ]
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let path = wide(path);
+        persist.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let mut target = vec![0u16; 32_768];
+        // Read the stored path only: Resolve could search the network or show UI.
+        link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let length = target
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(target.len());
+        (length > 0).then(|| PathBuf::from(OsString::from_wide(&target[..length])))
+    }
+}
+
+/// Classifies a Shell reference without opening it or resolving shortcut targets.
+/// COM must already be initialized when classifying `.lnk` files.
+pub fn classify_shell_item(parsing_name: &str, file_path: Option<&Path>) -> ShellItemCategory {
+    let Some(path) = file_path else {
+        return ShellItemCategory::SystemShortcut;
+    };
+    if parsing_name.starts_with("::") {
+        return ShellItemCategory::SystemShortcut;
+    }
+    if !is_unc_path(path) && path.is_dir() {
+        return ShellItemCategory::Folder;
+    }
+    if executable_extension(path) {
+        return ShellItemCategory::Executable;
+    }
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+    {
+        // Keep unavailable, empty and UWP shortcuts in the launchable group.
+        if is_unc_path(path) {
+            return ShellItemCategory::Executable;
+        }
+        let Some(target) = shortcut_target(path) else {
+            return ShellItemCategory::Executable;
+        };
+        let target_name = target.to_string_lossy();
+        if target_name.starts_with("::") || target_name.to_ascii_lowercase().starts_with("shell:") {
+            return ShellItemCategory::Executable;
+        }
+        if !is_unc_path(&target) && target.is_dir() {
+            return ShellItemCategory::Folder;
+        }
+        if executable_extension(&target) {
+            return ShellItemCategory::Executable;
+        }
+    }
+    ShellItemCategory::File
+}
+
+/// Checks a reference for cleanup without following local symlinks or probing UNC paths.
+/// Remote items are retained conservatively to avoid blocking the UI on a network share.
+pub fn shell_item_exists(parsing_name: &str, file_path: Option<&Path>) -> bool {
+    if is_unc_path(Path::new(parsing_name)) || file_path.is_some_and(is_unc_path) {
+        return true;
+    }
+    if parsing_name.starts_with("::") || file_path.is_none() {
+        return parse_pidl(parsing_name).is_ok();
+    }
+    file_path.is_some_and(|path| std::fs::symlink_metadata(path).is_ok())
 }
 
 pub(crate) fn desktop_folder_view() -> HostResult<IFolderView2> {
@@ -80,10 +195,12 @@ unsafe fn item_from_pidl(pidl: *const Common::ITEMIDLIST) -> HostResult<ShellIte
         .ok()
         .map(pwstr_owned)
         .map(PathBuf::from);
+    let category = classify_shell_item(&parsing_name, file_path.as_deref());
     Ok(ShellItem {
         parsing_name,
         display_name,
         file_path,
+        category,
     })
 }
 fn parse_pidl(name: &str) -> HostResult<Pidl> {
@@ -442,6 +559,165 @@ mod tests {
         Graphics::Gdi::{CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS},
         UI::WindowsAndMessaging::GetIconInfo,
     };
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir()
+                .join(format!("bizhi-shell-tests-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn classify_path(path: &Path) -> ShellItemCategory {
+        classify_shell_item(&path.to_string_lossy(), Some(path))
+    }
+
+    fn save_shortcut(link_path: &Path, target: &Path) -> windows::core::Result<()> {
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let target = wide(target);
+            link.SetPath(PCWSTR(target.as_ptr()))?;
+            let persist: IPersistFile = link.cast()?;
+            let link_path = wide(link_path);
+            persist.Save(PCWSTR(link_path.as_ptr()), true)
+        }
+    }
+
+    #[test]
+    fn shell_categories_use_the_default_sort_order() {
+        assert!(ShellItemCategory::SystemShortcut < ShellItemCategory::Executable);
+        assert!(ShellItemCategory::Executable < ShellItemCategory::Folder);
+        assert!(ShellItemCategory::Folder < ShellItemCategory::File);
+    }
+
+    #[test]
+    fn shell_categories_cover_namespace_folders_and_launchers() {
+        let directory = TestDirectory::new();
+        assert_eq!(classify_path(&directory.0), ShellItemCategory::Folder);
+        assert_eq!(
+            classify_shell_item(
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                Some(&directory.0)
+            ),
+            ShellItemCategory::SystemShortcut
+        );
+        assert_eq!(
+            classify_shell_item("virtual", None),
+            ShellItemCategory::SystemShortcut
+        );
+        for extension in [
+            "EXE",
+            "com",
+            "bat",
+            "CMD",
+            "msi",
+            "ps1",
+            "vbs",
+            "msc",
+            "appref-ms",
+            "url",
+            "cpl",
+        ] {
+            assert_eq!(
+                classify_path(&directory.0.join(format!("launcher.{extension}"))),
+                ShellItemCategory::Executable,
+                "extension {extension}"
+            );
+        }
+        assert_eq!(
+            classify_path(&directory.0.join("notes.txt")),
+            ShellItemCategory::File
+        );
+    }
+
+    #[test]
+    fn shortcuts_are_categorized_by_their_stored_targets() -> windows::core::Result<()> {
+        let _apartment = crate::OleApartment::initialize().expect("initialize test COM apartment");
+        let directory = TestDirectory::new();
+        let document = directory.0.join("document.txt");
+        std::fs::write(&document, "test document").unwrap();
+        for (name, target, category) in [
+            ("folder.lnk", directory.0.clone(), ShellItemCategory::Folder),
+            (
+                "program.LNK",
+                std::env::current_exe().unwrap(),
+                ShellItemCategory::Executable,
+            ),
+            ("document.lnk", document, ShellItemCategory::File),
+        ] {
+            let link_path = directory.0.join(name);
+            save_shortcut(&link_path, &target)?;
+            assert_eq!(classify_path(&link_path), category, "shortcut {name}");
+        }
+        let unavailable = directory.0.join("unavailable.lnk");
+        std::fs::write(&unavailable, []).unwrap();
+        assert_eq!(classify_path(&unavailable), ShellItemCategory::Executable);
+        let virtual_link = directory.0.join("virtual.lnk");
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let target = parse_pidl("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+                .expect("parse known virtual Shell object");
+            link.SetIDList(target.0)?;
+            let persist: IPersistFile = link.cast()?;
+            let name = wide(&virtual_link);
+            persist.Save(PCWSTR(name.as_ptr()), true)?;
+        }
+        assert_eq!(classify_path(&virtual_link), ShellItemCategory::Executable);
+        Ok(())
+    }
+
+    #[test]
+    fn shell_existence_checks_keep_remote_and_dangling_references() {
+        let directory = TestDirectory::new();
+        let local = directory.0.join("local.txt");
+        std::fs::write(&local, "reference").unwrap();
+        assert!(shell_item_exists(&local.to_string_lossy(), Some(&local)));
+        let missing = directory.0.join("missing.txt");
+        assert!(!shell_item_exists(
+            &missing.to_string_lossy(),
+            Some(&missing)
+        ));
+        for remote in [
+            r"\\bizhi-nonexistent.invalid\share\reference.txt",
+            r"\\?\UNC\bizhi-nonexistent.invalid\share\reference.txt",
+        ] {
+            assert!(shell_item_exists(remote, Some(Path::new(remote))));
+            assert!(shell_item_exists(remote, None));
+        }
+        let dangling = directory.0.join("dangling.txt");
+        // Creating symlinks requires Developer Mode or a privilege on some machines.
+        if std::os::windows::fs::symlink_file(&missing, &dangling).is_ok() {
+            assert!(!dangling.exists());
+            assert!(shell_item_exists(
+                &dangling.to_string_lossy(),
+                Some(&dangling)
+            ));
+        }
+    }
+
+    #[test]
+    fn shell_items_populate_categories_and_validate_virtual_references() {
+        let _apartment = crate::OleApartment::initialize().expect("initialize test COM apartment");
+        let directory = TestDirectory::new();
+        let item = shell_item_from_path(&directory.0).expect("load local Shell folder");
+        assert_eq!(item.category, ShellItemCategory::Folder);
+        let computer = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        assert!(shell_item_exists(computer, None));
+        assert!(!shell_item_exists("::{not-a-valid-guid}", None));
+    }
 
     #[test]
     fn shell_bitmap_conversion_preserves_icon_dimensions() -> windows::core::Result<()> {
