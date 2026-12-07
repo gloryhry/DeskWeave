@@ -1,0 +1,86 @@
+<svg viewBox="0 0 680 404" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif; font-weight: 400; stroke: none; }
+    .t-l1 { font-size: 14px; fill: #111827; }
+    .t-l4 { font-size: 12px; fill: #5f6368; }
+    .t-accent { font-size: 12px; fill: #3186ff; }
+    .frame { fill: #ffffff; stroke: #727676; stroke-width: 1.2; }
+    .zone { fill: #f2f0f0; stroke: #727676; stroke-width: 0.8; }
+    .zone-focal { fill: #dcf1ff; stroke: #3186ff; stroke-width: 1.25; }
+    .tile { fill: #e0dede; stroke: none; }
+    .tile-accent { fill: #3186ff; stroke: none; }
+    .bar { fill: #e8e6e6; stroke: #727676; stroke-width: 0.8; }
+    .divider { fill: none; stroke: #727676; stroke-width: 1.2; stroke-dasharray: 4 4; }
+    .handle { fill: #3186ff; stroke: none; }
+    .edge-arrow, .caret { fill: none; stroke: #111827; stroke-width: 1.3; stroke-linecap: round; }
+    .edge-arrow { stroke-dasharray: 0 4; marker-end: url(#lumi-caret-2); }
+  </style>
+  <defs>
+    <marker id="lumi-caret-2" viewBox="0 0 10 10" refX="7.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">
+      <path class="caret" d="M 3 1.2 L 7.5 5 L 3 8.8" fill="none" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect class="frame" x="18" y="16" width="644" height="256" rx="16"/>
+
+  <rect class="zone" x="34" y="30" width="180" height="106" rx="16"/>
+  <text class="t-l1" x="48" y="50" dominant-baseline="central">工作文档</text>
+  <rect class="tile" x="48" y="68" width="22" height="22" rx="4"/>
+  <rect class="tile" x="80" y="68" width="22" height="22" rx="4"/>
+  <rect class="tile" x="112" y="68" width="22" height="22" rx="4"/>
+  <rect class="tile" x="144" y="68" width="22" height="22" rx="4"/>
+  <text class="t-l4" x="48" y="112" dominant-baseline="central">纯净分区 · 无多余按钮</text>
+
+  <rect class="zone" x="228" y="30" width="180" height="106" rx="16"/>
+  <text class="t-l1" x="242" y="50" dominant-baseline="central">常用工具</text>
+  <rect class="tile" x="242" y="68" width="22" height="22" rx="4"/>
+  <rect class="tile" x="274" y="68" width="22" height="22" rx="4"/>
+  <rect class="tile" x="306" y="68" width="22" height="22" rx="4"/>
+  <text class="t-l4" x="242" y="112" dominant-baseline="central">支持折叠与自由拖拽</text>
+
+  <rect class="zone" x="34" y="148" width="374" height="108" rx="16"/>
+  <text class="t-l1" x="48" y="168" dominant-baseline="central">自定义分类分区</text>
+  <rect class="tile" x="48" y="186" width="22" height="22" rx="4"/>
+  <rect class="tile" x="84" y="186" width="22" height="22" rx="4"/>
+  <rect class="tile" x="120" y="186" width="22" height="22" rx="4"/>
+  <rect class="tile" x="156" y="186" width="22" height="22" rx="4"/>
+  <rect class="tile" x="192" y="186" width="22" height="22" rx="4"/>
+  <text class="t-l4" x="48" y="232" dominant-baseline="central">由托盘设置窗口统一增删与配置映射目录</text>
+
+  <line class="divider" x1="426" y1="30" x2="426" y2="124"/>
+  <rect class="handle" x="422" y="132" width="8" height="32" rx="4"/>
+  <line class="divider" x1="426" y1="172" x2="426" y2="256"/>
+
+  <rect class="zone-focal" x="444" y="30" width="202" height="122" rx="16"/>
+  <text class="t-l1" x="458" y="50" dominant-baseline="central">2026年12月</text>
+  <text class="t-accent" x="632" y="50" text-anchor="end" dominant-baseline="central">月 / 年</text>
+  <rect class="tile" x="458" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile" x="484" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile" x="510" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile-accent" x="536" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile" x="562" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile" x="588" y="68" width="18" height="18" rx="4"/>
+  <rect class="tile" x="614" y="68" width="18" height="18" rx="4"/>
+  <text class="t-l4" x="458" y="108" dominant-baseline="central">法定节假日 休/班 · 色标</text>
+  <text class="t-l4" x="458" y="130" dominant-baseline="central">单击日期展开 · 再点收起</text>
+
+  <rect class="zone" x="444" y="164" width="202" height="92" rx="16"/>
+  <text class="t-l1" x="458" y="184" dominant-baseline="central">12月6日 · 备忘</text>
+  <text class="t-accent" x="632" y="184" text-anchor="end" dominant-baseline="central">收起 ×</text>
+  <circle class="tile-accent" cx="464" cy="208" r="5"/>
+  <circle class="tile" cx="480" cy="208" r="5"/>
+  <circle class="tile" cx="496" cy="208" r="5"/>
+  <text class="t-l4" x="512" y="208" dominant-baseline="central">色标与笔记</text>
+  <text class="t-l4" x="458" y="234" dominant-baseline="central">默认关闭 · 点击日期平滑展开</text>
+
+  <rect class="bar" x="18" y="280" width="644" height="24" rx="4"/>
+  <text class="t-l4" x="34" y="292" dominant-baseline="central">Windows 任务栏</text>
+  <text class="t-l4" x="598" y="292" text-anchor="end" dominant-baseline="central">托盘图标</text>
+  <circle class="tile-accent" cx="616" cy="292" r="6"/>
+
+  <line class="edge-arrow" x1="616" y1="308" x2="616" y2="326"/>
+
+  <rect class="zone-focal" x="148" y="332" width="514" height="56" rx="16"/>
+  <text class="t-l1" x="405" y="352" text-anchor="middle" dominant-baseline="central">独立设置窗口（按需创建 · 关闭即销毁释放内存）</text>
+  <text class="t-l4" x="405" y="372" text-anchor="middle" dominant-baseline="central">壁纸来源切换  ·  新增与管理分区  ·  节假日同步  ·  外观与自启</text>
+</svg>

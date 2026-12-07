@@ -1,0 +1,49 @@
+param([switch]$Debug)
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $projectRoot
+try {
+    . "$PSScriptRoot\env.ps1"
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Rust MSVC cargo is required. See docs/BUILD.md.' }
+    if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) { throw 'Windows SDK rc.exe is required. Open Developer PowerShell for Visual Studio; see docs/BUILD.md.' }
+    $buildArguments = @('build','--locked','-p','bizhi')
+    $configuration = 'debug'
+    if (-not $Debug) { $buildArguments += '--release'; $configuration = 'release' }
+    & cargo @buildArguments
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+    $destination = Join-Path $projectRoot 'dist\bizhi-win-x64'
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    Copy-Item -LiteralPath "target\$configuration\bizhi.exe" -Destination "$destination\bizhi.exe" -Force
+    Copy-Item -LiteralPath README.md -Destination "$destination\README.md" -Force
+    Copy-Item -LiteralPath LICENSE -Destination "$destination\LICENSE" -Force
+    foreach ($folder in @('docs','ui')) {
+        $targetFolder = Join-Path $destination $folder
+        New-Item -ItemType Directory -Force -Path $targetFolder | Out-Null
+        Copy-Item -Path "$folder\*" -Destination $targetFolder -Recurse -Force
+    }
+    if (Test-Path docs\VALIDATION_REPORT.md) { Copy-Item docs\VALIDATION_REPORT.md "$destination\VALIDATION_REPORT.md" -Force }
+    $metadata = & cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --offline
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    $packages = ($metadata | ConvertFrom-Json).packages
+    $notices = @('bizhi third-party notices', 'Licenses below refer to statically linked dependencies. Full license files follow.', '')
+    foreach ($package in $packages | Sort-Object name) {
+        if ($package.name -like 'bizhi*') { continue }
+        $notices += "=== $($package.name) $($package.version) | $($package.license) ==="
+        $packageDirectory = Split-Path $package.manifest_path -Parent
+        foreach ($file in Get-ChildItem -LiteralPath $packageDirectory -File | Where-Object Name -Match '^(LICENSE|COPYING|NOTICE)') {
+            $notices += $file.Name
+            $notices += Get-Content -LiteralPath $file.FullName -Raw
+        }
+        $notices += ''
+    }
+    $notices | Set-Content -LiteralPath "$destination\THIRD_PARTY_NOTICES.txt" -Encoding utf8
+    Compress-Archive -Path "$destination\*" -DestinationPath (Join-Path $projectRoot 'dist\bizhi-win-x64.zip') -Force
+    # Explicit allowlist: no caches, toolchains, build outputs, Git data or test profiles.
+    $sourceEntries = @('Cargo.toml','Cargo.lock','README.md','LICENSE','.gitignore','apps','crates','db','docs','scripts','ui')
+    Compress-Archive -LiteralPath $sourceEntries -DestinationPath (Join-Path $projectRoot 'dist\bizhi-source.zip') -Force
+    $releaseFiles = @("$destination\bizhi.exe", (Join-Path $projectRoot 'dist\bizhi-win-x64.zip'), (Join-Path $projectRoot 'dist\bizhi-source.zip'))
+    $checksums = foreach ($file in $releaseFiles) { $hash = Get-FileHash -LiteralPath $file -Algorithm SHA256; "$($hash.Hash.ToLowerInvariant())  $([System.IO.Path]::GetFileName($file))" }
+    $checksums | Set-Content -LiteralPath (Join-Path $projectRoot 'dist\SHA256SUMS.txt') -Encoding ascii
+    Get-FileHash -LiteralPath "$destination\bizhi.exe" -Algorithm SHA256 | Format-List
+    Get-Item -LiteralPath $releaseFiles | Select-Object FullName,Length
+} finally { Pop-Location }
