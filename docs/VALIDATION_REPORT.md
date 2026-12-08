@@ -1,4 +1,21 @@
-# 壁纸工作台 0.1.0 UI 与自动布局验证报告
+# DeskWeave 0.1.0 UI 与自动布局验证报告
+
+## DeskWeave 更名与发布基础验证（2026-12-08）
+
+以下为本次更名后的结果，后文保留早期 UI 重构的历史记录，其测试数量、产物大小和未完成项不代表当前构建。
+
+- 全工作区 `cargo check`、格式检查、严格 Clippy（`-D warnings`）通过。
+- **153 项普通单元／辅助工具测试通过**：desktop 81、core 45、render 14、win_host 12、host_check 1。常规测试中 2 项原生图形用例为 ignored，不计入通过数量。
+- 显式运行 `native_smoke` 原生图形测试通过（1 项）；本次未将单独的 144 DPI 像素回读计为已执行。
+- 迁移回归覆盖完整目录移动、WAL／SHM 改名、中断重试、新旧数据库冲突、保留已有新数据、自定义 profile 改名及缓存路径修复。演示路径别名测试覆盖大小写与相邻目录边界。
+- Release 编译与便携／源码归档、SHA-256 清单生成通过；最终大小与摘要以本次 `dist/SHA256SUMS.txt` 为准。
+- 六个演示场景全部初始化并正常退出，生成 [README 使用的六张截图](screenshots/)。使用虚构桌面文件、便笺、事件和生成壁纸，无真实桌面枚举；设置截图裁去窗口外缘背景像素。
+- `Cargo.lock` 仅更新四个内部包名，第三方依赖及版本不变。原有节日显示改动保留。
+
+本次截图验证预览渲染与正常退出。真实 Explorer 挂载、系统开机自启、双屏混合 DPI 仍需要交互桌面验收。GitHub Actions 的首次远端执行需要提交工作流并推送标签后才能验证，不能用本地构建替代远端运行记录。
+
+---
+
 
 测试日期：2026-12-07。本报告将本轮重构后的验证与重构前基线分开记录，不能据此推导跨 Windows 版本认证或全部交互已验收。
 
@@ -135,11 +152,11 @@ $env:CARGO_NET_OFFLINE='true'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -NativeGraphics
 # 另显式运行库内的 144 DPI 像素回读测试
-powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\scripts\env.ps1; cargo test -p bizhi-render --lib blurred_background_fills_entire_144_dpi_target --locked --offline -- --ignored --nocapture"
+powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\scripts\env.ps1; cargo test -p deskweave-render --lib blurred_background_fills_entire_144_dpi_target --locked --offline -- --ignored --nocapture"
 # 在控制台进度显示受限的运行环境下
 powershell -NoProfile -ExecutionPolicy Bypass -Command '$ProgressPreference = ''SilentlyContinue''; & .\scripts\build.ps1'
 # 需可用的 Windows 交互桌面及托盘
-.\target\release\bizhi.exe --smoke-test --no-autostart --profile ".tools\refactor-smoke"
+.\target\release\DeskWeave.exe --smoke-test --no-autostart --profile ".tools\refactor-smoke"
 ```
 
 真实网络和接管复测可分别使用 LiveSync 与 host-smoke-test 参数，但本轮未将这些操作混入预览冒烟。测试后清理本轮临时 profile，错误与诊断证据保留在会话交付记录中。

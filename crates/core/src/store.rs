@@ -180,7 +180,7 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
             version <= SCHEMA_VERSION,
-            "数据库版本较新，请使用新版 bizhi 打开"
+            "数据库版本较新，请使用新版 DeskWeave 打开"
         );
         let old_partitions = self.has_column("partitions", "id")?;
         let needs_hidden = old_partitions && !self.has_column("partitions", "hidden")?;
@@ -960,6 +960,22 @@ impl Store {
         Ok(())
     }
 
+    /// Resume the legacy cache-path rewrite after a directory migration.
+    pub fn rewrite_state_path_prefix(
+        &self,
+        key: &str,
+        old_root: &Path,
+        new_root: &Path,
+    ) -> Result<bool> {
+        if let Some(value) = self.get_state(key)?
+            && let Some(updated) = crate::replace_path_prefix(Path::new(&value), old_root, new_root)
+        {
+            self.set_state(key, &updated.to_string_lossy())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Uses SQLite's online backup API; committed WAL data is included.
     pub fn backup_to(&self, destination: &Path) -> Result<()> {
         ensure!(!destination.exists(), "备份目标已存在，请使用新文件名");
@@ -1002,7 +1018,7 @@ impl Store {
                 [table],
                 |row| row.get(0),
             )?;
-            ensure!(exists, "不是 bizhi 数据备份：缺少 {table}");
+            ensure!(exists, "不是 DeskWeave 数据备份：缺少 {table}");
         }
         if version >= 3 {
             for table in ["batch_todo_rules", "countdown_events", "schedule_overrides"] {
@@ -1011,7 +1027,7 @@ impl Store {
                     [table],
                     |row| row.get(0),
                 )?;
-                ensure!(exists, "不是完整的 bizhi v3 数据备份：缺少 {table}");
+                ensure!(exists, "不是完整的 DeskWeave v3 数据备份：缺少 {table}");
             }
             let mut columns = imported.prepare("PRAGMA table_info(calendar_memos)")?;
             let names = columns
@@ -1019,7 +1035,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             ensure!(
                 names.iter().any(|name| name == "batch_id"),
-                "不是完整的 bizhi v3 数据备份：缺少 batch_id"
+                "不是完整的 DeskWeave v3 数据备份：缺少 batch_id"
             );
         }
         // Migrate an in-memory copy first, so malformed or incompatible backups leave live data untouched.
@@ -1306,6 +1322,46 @@ fn parse_date(date: &str) -> Result<NaiveDate> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cache_state_prefix_rewrite_is_resumable_and_keeps_external_paths() {
+        let store = Store::open_memory().unwrap();
+        let old = Path::new(r"C:\Users\Demo\bizhi");
+        let new = Path::new(r"C:\Users\Demo\DeskWeave");
+        store
+            .set_state(
+                "bing_current_path",
+                r"c:/users/demo/bizhi/wallpapers/bing/demo.jpg",
+            )
+            .unwrap();
+        assert!(
+            store
+                .rewrite_state_path_prefix("bing_current_path", old, new)
+                .unwrap()
+        );
+        assert_eq!(
+            std::path::PathBuf::from(store.get_state("bing_current_path").unwrap().unwrap()),
+            new.join(r"wallpapers/bing/demo.jpg")
+        );
+        assert!(
+            !store
+                .rewrite_state_path_prefix("bing_current_path", old, new)
+                .unwrap()
+        );
+        store
+            .set_state("bing_current_path", r"D:\Pictures\image.jpg")
+            .unwrap();
+        assert!(
+            !store
+                .rewrite_state_path_prefix("bing_current_path", old, new)
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_state("bing_current_path").unwrap().as_deref(),
+            Some(r"D:\Pictures\image.jpg")
+        );
+        assert!(!store.rewrite_state_path_prefix("unset", old, new).unwrap());
+    }
     use super::*;
 
     fn date(text: &str) -> NaiveDate {
@@ -1915,7 +1971,7 @@ mod tests {
     #[test]
     fn backup_roundtrip_includes_countdowns_batches_schedule_and_custom_order() {
         let directory = std::env::temp_dir().join(format!(
-            "bizhi-v3-backup-{}-{}",
+            "deskweave-v3-backup-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
@@ -1958,7 +2014,7 @@ mod tests {
     #[test]
     fn malformed_v3_backups_never_replace_live_data() {
         let directory = std::env::temp_dir().join(format!(
-            "bizhi-v3-invalid-{}-{}",
+            "deskweave-v3-invalid-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
@@ -2005,7 +2061,7 @@ mod tests {
     #[test]
     fn backup_includes_committed_wal_and_restore_validates_before_replacing() {
         let suffix = format!(
-            "bizhi-core-{}-{}",
+            "deskweave-core-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         );

@@ -1,6 +1,6 @@
 use super::*;
 
-const CALENDAR_OPTIONS_H: f32 = 204.0;
+const CALENDAR_OPTIONS_H: f32 = 253.0;
 const CALENDAR_HOLIDAY_H: f32 = 216.0;
 const CALENDAR_COLORS_H: f32 = 265.0;
 const CALENDAR_GAP: f32 = 16.0;
@@ -121,12 +121,19 @@ impl App {
                 SettingsAction::ToggleTerms,
             ),
             (
+                "显示节日",
+                "节日当天以节日名替代农历和节气",
+                self.config.show_festivals,
+                SettingsAction::ToggleFestivals,
+            ),
+            (
                 "周一作为每周第一天",
                 "按周一至周日排列日历",
                 self.config.week_starts_monday,
                 SettingsAction::ToggleWeekStart,
             ),
         ];
+        let count = preferences.len();
         for (row, (title, subtitle, enabled, action)) in preferences.into_iter().enumerate() {
             let top = y + 49.0 + row as f32 * 49.0;
             label(
@@ -153,7 +160,7 @@ impl App {
                 action,
                 false,
             );
-            if row != 2 {
+            if row + 1 != count {
                 divider(c, &theme, x + 22.0, top + 47.0, right - 22.0);
             }
         }
@@ -372,6 +379,10 @@ impl App {
             }
             SettingsAction::ToggleTerms => {
                 self.config.show_solar_terms = !self.config.show_solar_terms;
+                self.config.save(&self.paths)?;
+            }
+            SettingsAction::ToggleFestivals => {
+                self.config.show_festivals = !self.config.show_festivals;
                 self.config.save(&self.paths)?;
             }
             SettingsAction::ToggleWeekStart => {

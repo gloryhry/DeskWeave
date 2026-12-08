@@ -192,6 +192,45 @@ fn create_text_format(write: &IDWriteFactory, key: FormatKey) -> Result<IDWriteT
     }
 }
 
+fn single_line_text_width(
+    write: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    text: &str,
+) -> Result<f32> {
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let layout = write.CreateTextLayout(&utf16, format, 10_000.0, 10_000.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        Ok(metrics.widthIncludingTrailingWhitespace.ceil())
+    }
+}
+
+fn fallback_text_width(text: &str, style: TextStyle) -> f32 {
+    text.chars().count() as f32 * style.size
+}
+
+/// Measures single-line text in DIPs without creating a canvas or graphics device.
+/// Empty text has zero width; DirectWrite failures estimate one em per character.
+pub fn measure_text_width(text: &str, style: TextStyle) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let measured = (|| -> Result<f32> {
+        let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let format = create_text_format(
+            &write,
+            FormatKey {
+                size_q4: (style.size.clamp(6.0, 96.0) * 4.0).round() as u32,
+                weight: style.weight,
+                wrap: false,
+            },
+        )?;
+        single_line_text_width(&write, &format, text)
+    })();
+    measured.unwrap_or_else(|_| fallback_text_width(text, style))
+}
+
 fn wrapped_text_height(
     write: &IDWriteFactory,
     format: &IDWriteTextFormat,
@@ -788,6 +827,21 @@ impl Canvas {
                 None,
             );
         }
+    }
+
+    /// Measures single-line text in DIPs, using this canvas's font cache.
+    pub fn measure_text_width(&self, text: &str, style: TextStyle) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let style = TextStyle {
+            wrap: false,
+            ..style
+        };
+        self.graphics
+            .format(style)
+            .and_then(|format| single_line_text_width(&self.graphics.write, &format, text))
+            .unwrap_or_else(|_| fallback_text_width(text, style))
     }
 
     /// Measures the full wrapped text height in DIPs, using this canvas's font cache.

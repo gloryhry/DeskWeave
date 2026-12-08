@@ -1,4 +1,4 @@
-"""Generate the original bizhi calendar mark without external artwork."""
+"""Generate the original DeskWeave calendar mark without external artwork."""
 from pathlib import Path
 from PIL import Image, ImageDraw
 
@@ -17,4 +17,4 @@ for y in (133, 164):
 draw.rounded_rectangle((164, 153, 194, 185), radius=8, fill="#3D91EF")
 destination = Path(__file__).resolve().parents[1] / "apps/desktop/assets"
 destination.mkdir(parents=True, exist_ok=True)
-image.save(destination / "bizhi.ico", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+image.save(destination / "deskweave.ico", sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])

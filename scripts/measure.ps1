@@ -4,8 +4,8 @@ param(
     [string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
-# Read-only sampler. Launch/close bizhi separately; no Explorer or registry changes here.
-$processRows = Get-CimInstance Win32_Process -Filter "name = 'bizhi.exe'"
+# Read-only sampler. Launch/close DeskWeave separately; no Explorer or registry changes here.
+$processRows = Get-CimInstance Win32_Process -Filter "name = 'DeskWeave.exe'"
 $ids = @($MainProcessId) + @($processRows | Where-Object { $_.ParentProcessId -eq $MainProcessId -and $_.CommandLine -match '--guard' } | ForEach-Object { [int]$_.ProcessId })
 $before = @{}
 foreach ($id in $ids) { $p = Get-Process -Id $id; $before[$id] = $p.TotalProcessorTime.TotalSeconds }

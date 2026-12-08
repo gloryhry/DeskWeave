@@ -177,10 +177,14 @@ impl SyncService {
         let mut not_found = 0;
         for url in endpoints {
             let result = (|| -> Result<Option<SyncReport>> {
-                let mut request = self
-                    .agent
-                    .get(&url)
-                    .header("User-Agent", "bizhi/0.1 (+Windows desktop calendar)");
+                let mut request = self.agent.get(&url).header(
+                    "User-Agent",
+                    concat!(
+                        "DeskWeave/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (+Windows desktop calendar)"
+                    ),
+                );
                 if let Some(previous) = &previous
                     && previous.source_url == url
                     && let Some(etag) = &previous.etag
@@ -679,7 +683,7 @@ mod tests {
     #[test]
     fn thumbnail_cache_is_validated_and_pruned_independently() {
         let root = std::env::temp_dir().join(format!(
-            "bizhi-thumbnails-{}-{}",
+            "deskweave-thumbnails-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         ));
@@ -743,7 +747,7 @@ mod tests {
     #[test]
     fn importing_a_local_image_keeps_the_original_file() {
         let root = std::env::temp_dir().join(format!(
-            "bizhi-import-{}-{}",
+            "deskweave-import-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap()
         ));

@@ -1,13 +1,13 @@
 //! Live network diagnostic. Requires an explicit scratch profile path and never touches AppData.
 use anyhow::{Context, Result, bail};
-use bizhi_core::{AppPaths, Store, SyncService};
+use deskweave_core::{AppPaths, Store, SyncService};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let profile = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .context("用法: cargo run -p bizhi-core --example sync_check -- <临时 profile 目录>")?;
+        .context("用法: cargo run -p deskweave-core --example sync_check -- <临时 profile 目录>")?;
     let paths = AppPaths::at(profile);
     paths.ensure()?;
     let mut store = Store::open(&paths.database)?;

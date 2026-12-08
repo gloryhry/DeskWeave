@@ -568,8 +568,10 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("bizhi-shell-tests-{}-{nonce}", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "deskweave-shell-tests-{}-{nonce}",
+                std::process::id()
+            ));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -691,8 +693,8 @@ mod tests {
             Some(&missing)
         ));
         for remote in [
-            r"\\bizhi-nonexistent.invalid\share\reference.txt",
-            r"\\?\UNC\bizhi-nonexistent.invalid\share\reference.txt",
+            r"\\deskweave-nonexistent.invalid\share\reference.txt",
+            r"\\?\UNC\deskweave-nonexistent.invalid\share\reference.txt",
         ] {
             assert!(shell_item_exists(remote, Some(Path::new(remote))));
             assert!(shell_item_exists(remote, None));

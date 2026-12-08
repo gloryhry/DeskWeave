@@ -1,6 +1,6 @@
 use crate::{AppConfig, HolidayDay, Store, WorkScheduleConfig, WorkScheduleMode};
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use lunar_rust::{
     lunar::LunarRefHelper,
     solar::{self, SolarRefHelper},
@@ -83,6 +83,8 @@ pub struct CalendarCell {
     pub is_today: bool,
     pub lunar: String,
     pub solar_term: String,
+    #[serde(default)]
+    pub festival: String,
     pub holiday: Option<HolidayDay>,
     pub color: Option<String>,
     pub has_notes: bool,
@@ -101,9 +103,72 @@ pub struct MonthView {
     pub cells: Vec<CalendarCell>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DayLabels {
+    pub lunar: String,
+    pub solar_term: String,
+    pub festivals: Vec<&'static str>,
+}
+
 thread_local! {
     // Calendar labels are immutable. Retain at most roughly two years, not every date visited.
-    static LABEL_CACHE: RefCell<BTreeMap<NaiveDate,(String,String)>> = const { RefCell::new(BTreeMap::new()) };
+    static LABEL_CACHE: RefCell<BTreeMap<NaiveDate, DayLabels>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn gregorian_festival(date: NaiveDate) -> Option<&'static str> {
+    match (date.month(), date.day()) {
+        (1, 1) => Some("元旦"),
+        (3, 8) => Some("妇女节"),
+        (3, 12) => Some("植树节"),
+        (5, 1) => Some("劳动节"),
+        (5, 4) => Some("青年节"),
+        (6, 1) => Some("儿童节"),
+        (7, 1) => Some("建党节"),
+        (8, 1) => Some("建军节"),
+        (9, 10) => Some("教师节"),
+        (10, 1) => Some("国庆节"),
+        _ => None,
+    }
+}
+
+fn lunar_festival(month: i64, day: i64) -> Option<&'static str> {
+    // Leap months are negative and deliberately do not repeat traditional festivals.
+    match (month, day) {
+        (1, 1) => Some("春节"),
+        (1, 15) => Some("元宵节"),
+        (2, 2) => Some("龙抬头"),
+        (5, 5) => Some("端午节"),
+        (7, 7) => Some("七夕"),
+        (7, 15) => Some("中元节"),
+        (8, 15) => Some("中秋节"),
+        (9, 9) => Some("重阳节"),
+        (12, 8) => Some("腊八节"),
+        (12, 23) => Some("小年"),
+        _ => None,
+    }
+}
+
+fn popular_festival(date: NaiveDate) -> Option<&'static str> {
+    match (date.month(), date.day()) {
+        (2, 14) => Some("情人节"),
+        (5, 8..=14) if date.weekday() == Weekday::Sun => Some("母亲节"),
+        (6, 15..=21) if date.weekday() == Weekday::Sun => Some("父亲节"),
+        (12, 24) => Some("平安夜"),
+        (12, 25) => Some("圣诞节"),
+        _ => None,
+    }
+}
+
+fn is_lunar_new_year_eve(date: NaiveDate) -> bool {
+    let Some(next) = date.succ_opt() else {
+        return false;
+    };
+    if next.year() > 2100 {
+        return false;
+    }
+    let lunar =
+        solar::from_ymd(next.year().into(), next.month().into(), next.day().into()).get_lunar();
+    lunar.get_month() == 1 && lunar.get_day() == 1
 }
 
 pub struct CalendarService;
@@ -122,31 +187,56 @@ impl CalendarService {
     }
 
     /// The civil date is interpreted in the Chinese calendar's UTC+8 convention.
-    /// The crate's built-in holiday data is deliberately not used for official rest/work badges.
-    pub fn lunar_label(date: NaiveDate) -> (String, String) {
+    /// Festival names use our offline rules, independently of official rest/work badges.
+    pub fn day_labels(date: NaiveDate) -> DayLabels {
         if !(1901..=2100).contains(&date.year()) {
-            return (String::new(), String::new());
+            return DayLabels::default();
         }
         LABEL_CACHE.with(|cache| {
-            if let Some(label) = cache.borrow().get(&date) {
-                return label.clone();
+            if let Some(labels) = cache.borrow().get(&date) {
+                return labels.clone();
             }
             let lunar = solar::from_ymd(date.year().into(), date.month().into(), date.day().into())
                 .get_lunar();
+            let month = lunar.get_month();
             let day = lunar.get_day();
             let label = if day == 1 {
                 format!("{}月", lunar.get_month_in_chinese())
             } else {
                 lunar.get_day_in_chinese()
             };
-            let value = (label, lunar.get_jie_qi());
+            let solar_term = lunar.get_jie_qi();
+            let mut festivals = Vec::new();
+            festivals.extend(gregorian_festival(date));
+            festivals.extend(lunar_festival(month, day));
+            if solar_term == "清明" {
+                festivals.push("清明节");
+            }
+            if month.abs() == 12 && day >= 29 && is_lunar_new_year_eve(date) {
+                festivals.push("除夕");
+            }
+            festivals.extend(popular_festival(date));
+            let labels = DayLabels {
+                lunar: label,
+                solar_term,
+                festivals,
+            };
             let mut cache = cache.borrow_mut();
             if cache.len() >= 800 {
                 cache.clear();
             }
-            cache.insert(date, value.clone());
-            value
+            cache.insert(date, labels.clone());
+            labels
         })
+    }
+
+    pub fn lunar_label(date: NaiveDate) -> (String, String) {
+        let labels = Self::day_labels(date);
+        (labels.lunar, labels.solar_term)
+    }
+
+    pub fn festivals(date: NaiveDate) -> Vec<&'static str> {
+        Self::day_labels(date).festivals
     }
 
     pub fn month(
@@ -161,17 +251,28 @@ impl CalendarService {
         let cells = dates
             .into_iter()
             .map(|date| {
-                let (mut lunar, mut solar_term) = if config.show_lunar || config.show_solar_terms {
-                    Self::lunar_label(date)
-                } else {
-                    (String::new(), String::new())
-                };
+                let mut labels =
+                    if config.show_lunar || config.show_solar_terms || config.show_festivals {
+                        Self::day_labels(date)
+                    } else {
+                        DayLabels::default()
+                    };
                 if !config.show_lunar {
-                    lunar.clear();
+                    labels.lunar.clear();
                 }
                 if !config.show_solar_terms {
-                    solar_term.clear();
+                    labels.solar_term.clear();
                 }
+                let festival = if config.show_festivals {
+                    labels
+                        .festivals
+                        .first()
+                        .copied()
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    String::new()
+                };
                 let summary = summaries.get(&date).cloned().unwrap_or_default();
                 let (is_rest_day, badge) = resolve_day_schedule(
                     date,
@@ -183,8 +284,9 @@ impl CalendarService {
                     date,
                     in_month: date.month() == month && date.year() == year,
                     is_today: date == today,
-                    lunar,
-                    solar_term,
+                    lunar: labels.lunar,
+                    solar_term: labels.solar_term,
+                    festival,
                     holiday: summary.holiday,
                     color: summary.color,
                     has_notes: summary.has_notes,
@@ -392,6 +494,68 @@ mod tests {
         let sunday = CalendarService::month_grid(2024, 2, false).unwrap();
         assert_eq!(sunday[0], NaiveDate::from_ymd_opt(2024, 1, 28).unwrap());
         assert!(CalendarService::month_grid(2024, 13, true).is_err());
+    }
+
+    #[test]
+    fn festivals_follow_priority_and_rules() {
+        let cases: &[(&str, &[&str])] = &[
+            ("2020-10-01", &["国庆节", "中秋节"]),
+            ("2010-02-14", &["春节", "情人节"]),
+            ("2014-02-14", &["元宵节", "情人节"]),
+            ("2024-02-09", &["除夕"]),
+            ("2025-01-28", &["除夕"]),
+            ("2026-02-16", &["除夕"]),
+            ("2018-02-15", &["除夕"]),
+            ("2018-02-14", &["情人节"]),
+            ("2026-02-15", &[]),
+            ("2026-02-17", &["春节"]),
+            ("2023-02-21", &["龙抬头"]),
+            ("2023-03-23", &[]),
+            ("2026-05-10", &["母亲节"]),
+            ("2026-05-03", &[]),
+            ("2026-06-21", &["父亲节"]),
+            ("2026-06-19", &["端午节"]),
+            ("2026-09-25", &["中秋节"]),
+            ("2026-01-01", &["元旦"]),
+            ("2026-12-24", &["平安夜"]),
+            ("2026-12-25", &["圣诞节"]),
+        ];
+        for &(text, expected) in cases {
+            assert_eq!(CalendarService::festivals(date(text)), expected, "{text}");
+        }
+        let mut qingming_days = 0;
+        for day in 4..=6 {
+            let date = NaiveDate::from_ymd_opt(2026, 4, day).unwrap();
+            let labels = CalendarService::day_labels(date);
+            if labels.solar_term == "清明" {
+                qingming_days += 1;
+                assert_eq!(labels.festivals, ["清明节"], "{date}");
+            } else {
+                assert!(labels.festivals.is_empty(), "{date}");
+            }
+        }
+        assert_eq!(qingming_days, 1);
+    }
+
+    #[test]
+    fn month_cells_expose_top_festival_independent_of_lunar_toggle() {
+        let store = Store::open_memory().unwrap();
+        let date = date("2020-10-01");
+        let mut config = AppConfig {
+            show_lunar: false,
+            show_solar_terms: false,
+            show_festivals: true,
+            ..AppConfig::default()
+        };
+        let month = CalendarService::month(2020, 10, date, &store, &config).unwrap();
+        let cell = month.cells.iter().find(|cell| cell.date == date).unwrap();
+        assert_eq!(cell.festival, "国庆节");
+        assert!(cell.lunar.is_empty());
+        assert!(cell.solar_term.is_empty());
+        config.show_festivals = false;
+        let month = CalendarService::month(2020, 10, date, &store, &config).unwrap();
+        let cell = month.cells.iter().find(|cell| cell.date == date).unwrap();
+        assert!(cell.festival.is_empty());
     }
 
     #[test]

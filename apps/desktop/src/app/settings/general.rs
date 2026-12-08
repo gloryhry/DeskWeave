@@ -170,7 +170,7 @@ impl App {
         );
         label(
             c,
-            &self.paths.root.to_string_lossy(),
+            &self.display_demo_path(&self.paths.root.to_string_lossy()),
             rect(x + 22.0, storage_y + 47.0, right - 22.0, storage_y + 73.0),
             11.0,
             FontWeight::Regular,
@@ -191,7 +191,7 @@ impl App {
         let about_y = storage_y + 148.0;
         label(
             c,
-            &format!("壁纸工作台 {}", env!("CARGO_PKG_VERSION")),
+            &format!("DeskWeave {}", env!("CARGO_PKG_VERSION")),
             rect(x + 2.0, about_y, right - 5.0, about_y + 26.0),
             12.0,
             FontWeight::Medium,
@@ -314,7 +314,7 @@ impl App {
 
 fn unique_backup_directory(folder: &std::path::Path) -> PathBuf {
     let timestamp = Local::now().format("%Y%m%d-%H%M%S");
-    let stem = format!("bizhi-backup-{timestamp}");
+    let stem = format!("deskweave-backup-{timestamp}");
     let mut destination = folder.join(&stem);
     let mut sequence = 2;
     while destination.exists() {
@@ -329,8 +329,10 @@ fn read_backup_config(source: &std::path::Path) -> Result<Option<AppConfig>> {
     let sibling = source.parent().unwrap_or_else(|| std::path::Path::new("."));
     let config = if paired.is_file() {
         paired
-    } else if source.file_name() == Some(std::ffi::OsStr::new("bizhi.db"))
-        && sibling.join("config.toml").is_file()
+    } else if matches!(
+        source.file_name().and_then(|name| name.to_str()),
+        Some("deskweave.db" | "bizhi.db")
+    ) && sibling.join("config.toml").is_file()
     {
         sibling.join("config.toml")
     } else {

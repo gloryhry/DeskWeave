@@ -240,7 +240,7 @@ fn autostart_command(executable: &Path) -> OsString {
 }
 pub fn set_autostart(enabled: bool) -> HostResult<()> {
     let key_name = wide(RUN_KEY);
-    let name = wide("bizhi");
+    let name = wide("DeskWeave");
     let command = if enabled {
         Some(wide(autostart_command(
             &std::env::current_exe().map_err(|e| e.to_string())?,
@@ -276,6 +276,11 @@ pub fn set_autostart(enabled: bool) -> HostResult<()> {
         } else {
             RegDeleteValueW(key, name.as_ptr())
         };
+        // Clean up the old value only after the new setting was applied.
+        if status == 0 || (!enabled && status == 2) {
+            let legacy_name = wide("bizhi");
+            let _ = RegDeleteValueW(key, legacy_name.as_ptr());
+        }
         RegCloseKey(key);
         if status == 0 || (!enabled && status == 2) {
             Ok(())
@@ -287,7 +292,7 @@ pub fn set_autostart(enabled: bool) -> HostResult<()> {
 pub fn autostart_enabled() -> bool {
     unsafe {
         let key_name = wide(RUN_KEY);
-        let name = wide("bizhi");
+        let name = wide("DeskWeave");
         let mut key = 0isize;
         if RegOpenKeyExW(HKCU, key_name.as_ptr(), 0, 1, &mut key) != 0 {
             return false;
@@ -323,9 +328,9 @@ mod tests {
     #[test]
     fn login_command_quotes_space_and_chinese_paths_and_starts_silently() {
         for executable in [
-            r"C:\Program Files\bizhi\bizhi.exe",
-            r"C:\软件\日历 壁纸\bizhi.exe",
-            r"C:\bizhi.exe",
+            r"C:\Program Files\DeskWeave\DeskWeave.exe",
+            r"C:\软件\日历 壁纸\DeskWeave.exe",
+            r"C:\DeskWeave.exe",
         ] {
             assert_eq!(
                 autostart_command(Path::new(executable)),

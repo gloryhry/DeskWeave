@@ -1,112 +1,219 @@
-# 壁纸工作台 · Windows 分区日历壁纸
+# DeskWeave
 
-基于 Rust、Win32 与 Direct2D 的 Windows 原生桌面软件，提供文件分区、年/月日历、日期备忘和系统/本地/Bing 壁纸。界面参考 [六张 UI 设计图](ui/)，统一为浅色/深色磨砂桌面卡片与 Fluent 设置中心，无 Electron 或 WebView2 运行时依赖。
+**把文件、日程与壁纸编织在同一个 Windows 桌面上。**
 
-当前交付为 Windows x64 便携程序和源代码。程序面向 Windows 10 / Windows 11，桌面嵌入取决于 Explorer 实际窗口结构。本轮自动检查、预览冒烟及仍需实机验收的范围见 [验证报告](docs/VALIDATION_REPORT.md)。设计图是视觉参考，不能代替运行截图或系统验收结果。
+[![CI](https://github.com/gloryhry/DeskWeave/actions/workflows/ci.yml/badge.svg)](https://github.com/gloryhry/DeskWeave/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/gloryhry/DeskWeave)](https://github.com/gloryhry/DeskWeave/releases)
+![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)
+![Rust · Win32 · Direct2D](https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-DEA584)
+[![MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-## 功能与操作
+DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸工具**。左侧用自由布局的卡片整理文件，右侧把月历、全年日历、日期备忘、待办、排班和倒计时放在随时可见的位置；背景可使用系统壁纸、本地图片或 Bing 每日图片。
 
-- **自由工作区**：拖动左右分界实时调整左侧宽度，也可在设置中使用 20%–85% 比例滑块；松开后保存。窄屏会为日历保留最低可用宽度，因此实际边界受可见空间约束。
-- **独立分区与自动避让**：拖动标题移动，四边与四角均可缩放，图标实时换行。新建优先使用空白区，空间不足时自动拆分最大可拆分区；移动/缩放时联动调整邻区长宽，工作区调窄、展开或恢复显示时也会自动解冲突。支持 8 DIP 网格及邻边吸附，正常容量内保留 16 DIP 间距；手势取消恢复所有受影响分区。双击标题折叠/展开，悬停显示数量、折叠和菜单。
-- **溢出滚动**：固定标题栏，内容按像素纵向滚动；滚轮每格 48 DIP，可拖动右侧细滚动条，停止操作后延迟淡出。文件名最多占两行，支持 Ctrl 多选、空白区框选和分区内拖动排序。
-- **日历**：月/年胶囊切换，点击年月标题进入年视图，点击年历月份标题返回该月。滚轮切月；年历按宽度显示 3/2/1 列并纵向滚动。提供前后导航和条件显示的“今天”。
-- **日期摘要**：离线农历与二十四节气、红色周末、今日强调圆、选中描边、日期色标，以及公告放假“休”和调休补班“班”。月历和年历均显示独立状态点：未完成待办为蓝点，全部完成自动变绿点，随记为琥珀点；取消完成恢复蓝点，删除全部待办或清空随记后移除对应标记。日历支持 1901–2100 年。
-- **备忘卡片**：点击日期后在日历下方展开，空间不足时放在左侧。八个色标、系统自定义取色器、滚动待办、可折叠笔记和底部添加框；按 Enter 添加待办，Ctrl+Enter 也可添加。笔记 300 ms 防抖保存，失焦、折叠、切日及关闭前读取实时内容保存，支持图钉固定、Esc 与失焦收起。
-- **统一主题**：设置 → 分区管理选择跟随系统/浅色/深色，调整卡片全局不透明度 20%–100%。桌面和备忘共享模糊壁纸材质、染色、细描边及阴影；设置采用不透明 Fluent 配色，保留原生文本输入。
-- **壁纸**：系统原壁纸、本地 JPG/PNG/BMP/WebP、Bing；支持 Fill/Fit/Center、暗化和模糊。Bing 最近七天显示横向缩略图，选中后后台下载大图。
-- **设置中心**：四页导航，开关、滑块、分段控件即时生效；Tab、方向键、Space/Enter、Esc 支持键盘操作。新建分区使用弹层，重命名与删除确认在列表内完成。
+界面基于 Win32、Direct2D、DirectWrite 与 DirectComposition，实现浅色／深色磨砂卡片与 Fluent 设置中心。程序没有 Electron 或 WebView2 运行时依赖；SQLite 与 Visual C++ 运行库静态链接，提供 Windows x64 便携包。绘制采用事件驱动与按需刷新，具体性能和桌面兼容情况以实际测试为准。
 
-默认“桌面”分区显示未分类的真实文件及此电脑、回收站等 Shell 对象，不能删除或隐藏。首次布局及“重置布局”按可用宽度使用等宽通高列，列过窄时改为等高纵向排列；重置同时恢复默认 68% 比例。锁定布局后仍可选择、打开、滚动和分类文件。防重叠受最小尺寸容量限制：工作区放不下所有分区时不自动删除/隐藏，回退槽位仍可能重复，需扩大工作区或减少可见分区。
+[下载最新版本](https://github.com/gloryhry/DeskWeave/releases/latest) · [快速开始](#快速开始) · [功能介绍](#功能介绍) · [构建与发布](#构建与发布)
 
-### 文件引用与真实文件操作
+## 界面预览
 
-虚拟分组只保存引用。把桌面项目归入分组、删除分组或清除分类关系均不搬动、删除原文件；未分类的桌面项目回到默认“桌面”分区。双击与原生右键菜单直接作用于对应 Shell 对象，右键执行删除、重命名仍会实际修改文件。
+以下为 **DeskWeave 实际运行的预览截图**，使用独立演示数据、虚构文件名、样例待办与原创生成壁纸。截图中的路径属于虚构的 `Demo` 用户；不包含拍摄电脑的真实桌面文件、用户目录、任务栏或其他应用。演示休／班数据仅用于展示界面。
 
-目录映射分区展示绑定目录的实际内容：创建、恢复备份时立即载入，托盘“刷新桌面文件”也会刷新文件夹列表；直接子文件与子文件夹按名称稳定排序。向其中拖入文件执行 Windows Shell 真实复制/移动：外部拖入默认复制，Shift 请求移动，Ctrl 请求复制，系统处理冲突与取消。拖入虚拟分组仅建立引用；拖出到资源管理器使用 Shell 拖放。
+### 浅色桌面：分区、月历和倒计时
 
-普通运行在主屏显示分区和日历，副屏保留原壁纸。隐藏原生桌面图标是 Shell 全局状态，因此副屏原生图标也会隐藏，项目集中显示于主屏。
+![DeskWeave 浅色桌面：工作文档、桌面、项目资料三个分区和右侧月历](docs/screenshots/01-desktop-light.png)
 
-## 启动与预览
+虚拟分区整理工作文档，文件夹分区展示项目资料；右侧月历同时呈现农历、节气、节日、休／班状态、日期色标及待办／随记标记，倒计时可折叠为标题栏。
 
-解压便携包，运行 `bizhi.exe`。第一次普通运行打开设置中心，默认开启当前用户开机自启；之后可在设置中关闭。自启启动保持托盘和桌面运行。更换 exe 目录后，正常运行会修正已启用的自启路径，关闭偏好持续保留。
+### 日期备忘：待办、随记与事件倒计时
 
-默认数据目录为 `%LOCALAPPDATA%\bizhi`。显示名为「壁纸工作台」，可执行文件名、原数据路径、Run 值名和互斥名继续使用 `bizhi`，旧配置无需手工改名。
+![日期备忘卡片与展开的事件倒计时](docs/screenshots/02-memo-countdown.png)
+
+点击日期打开可固定、移动和缩放的备忘卡片，查看待办完成状态、编辑中文随记，并用日期颜色区分安排。独立倒计时面板展示事件与剩余天数。
+
+### 全年视图：十二个月一屏浏览
+
+![全年日历与日期状态标记](docs/screenshots/03-calendar-year.png)
+
+月／年切换保留日期上下文；全年日历按可用宽度调整列数并支持滚动，年视图收起倒计时面板，为日期浏览留出空间。
+
+### 深色桌面：统一的磨砂主题
+
+![DeskWeave 深色磨砂桌面、月历与事件倒计时](docs/screenshots/04-desktop-dark.png)
+
+分区、日历、备忘与设置共用主题配色。磨砂卡片从壁纸采样材质，同时保留清晰的文字、图标与日期状态。
+
+### 分区管理：虚拟分组和目录映射
+
+![分区管理设置：分区类型、显示开关和虚构的目录映射路径](docs/screenshots/05-settings-partitions.png)
+
+设置中心集中管理新建、重命名、删除和显隐。列表区分默认桌面、虚拟分区与文件夹分区；继续向下滚动可以调整布局与外观。
+
+### 日历设置：显示偏好与大小周排班
+
+![日历显示开关与工作休息安排的大小周模式](docs/screenshots/06-settings-calendar.png)
+
+农历、节气、节日和每周起始日均可独立配置。排班支持双休、单休、大小周与按月自定义，页面下方还提供批量待办、节假日同步及色标名称设置。
+
+## 功能介绍
+
+### 文件分区与自由布局
+
+- **虚拟分组**：只保存文件引用，适合按项目或用途组织文件。分类、取消分类或删除分区不会搬动和删除原文件。
+- **文件夹映射**：直接展示绑定目录的文件和子文件夹；创建、恢复备份及手动刷新时载入目录内容。
+- **自由布局**：拖动标题移动，拖动四边或四角缩放；支持 8 DIP 网格、邻边吸附、双击标题折叠与展开。
+- **自动避让**：新建优先寻找空白空间，必要时拆分现有分区；移动、缩放和调整工作区比例时联动调整邻区。取消手势会恢复布局基线。
+- **文件操作**：支持选择、Ctrl 多选、框选、双击打开、原生 Shell 右键菜单以及 OLE 拖入／拖出。内容超出分区时按像素滚动，标题栏保持固定。
+- **排序与刷新**：默认按系统入口、应用／应用快捷方式、文件夹、普通文件分类，同类按名称排列；手动拖动保留自定义顺序，可恢复默认分类排序。文件变化通知合并后异步刷新。
+- **工作区调整**：拖动左右分界，或在设置中调整 20%–85% 比例；锁定布局后仍能选择、打开、滚动和分类文件。
+
+默认“桌面”分区显示未分类桌面文件和此电脑、回收站等 Shell 对象，不能删除或隐藏。自动避让受最小尺寸和工作区容量限制，分区过多时需要扩大工作区或减少可见分区。
+
+> 文件夹分区中的拖入会执行 Windows Shell **真实复制／移动**：默认复制，Shift 请求移动，Ctrl 请求复制，由系统处理冲突与取消。原生右键菜单里的删除、重命名也会实际修改文件。
+
+### 日历、节日与灵活排班
+
+- 月历与全年视图切换；点击年月标题进入年视图，点击年历月份返回对应月份，支持前后导航与“今天”。
+- 1901–2100 年离线农历与二十四节气，内置常见公历／农历节日。月历副标签按“节日 → 节气 → 农历”优先显示，节日可独立关闭。
+- 从 [holiday-cn](https://github.com/NateScarlet/holiday-cn) 同步国务院公告衍生的放假／调休数据，并保留公告来源；网络不可用时继续使用缓存，未公布的安排不会推测生成。
+- 排班支持双休、单休、跨年连续的大小周，以及按月自定义；日期右键可快速设置休／班或恢复默认。
+- 休班判定优先级为 **手动指定 → 官方节假日／调休 → 周排班规则**。
+- 月／年历共用状态标记：未完成待办显示蓝点，全部完成变为绿点，随记显示独立琥珀点；日期颜色与状态点分别表达信息。
+
+### 日期备忘、批量待办和倒计时
+
+- **日期备忘**：点击日期展开，支持拖动、四边／四角缩放、尺寸记忆、图钉固定、Esc 与失焦收起；空间不足时自动调整弹出位置。
+- **多行待办**：输入框和条目按文本自动增高，支持行内编辑、勾选、删除。Enter 提交，Shift+Enter 换行，并保留中文输入法组合保护。
+- **自由随记**：可折叠的中文多行编辑区，300 ms 防抖保存；切换日期、失焦、折叠和退出前刷新内容。纯空白内容按清空处理。
+- **日期色标**：八个预设颜色、可编辑的语义名称与系统自定义取色器。
+- **批量待办**：按多个日期、每周指定星期或每月指定日期生成；支持起止范围、同日同内容去重和短月跳过无效日期，单条规则最多生成 730 个日期。编辑／删除规则时保留已完成历史。
+- **倒计时面板**：新增、编辑和删除事件，展示“还有 X 天”“今天”“已过去 X 天”；当天与未来事件优先，过去事件后置并弱化显示。
+
+### 壁纸与统一主题
+
+- 支持系统原壁纸、本地 JPG／PNG／BMP／WebP 与 Bing 最近七日图片。
+- 支持 Fill／Fit／Center、暗化和模糊；Bing 缩略图与大图分别缓存，选中后按需下载。
+- 跟随系统、浅色和深色三种主题，卡片不透明度 20%–100%。桌面与备忘共享壁纸磨砂材质，设置中心使用不透明 Fluent 表面和原生文本控件。
+- 四页设置中心支持 Tab、方向键、Space／Enter 和 Esc，开关和滑块即时反馈。
+
+### 安全接管与本地数据
+
+普通模式将界面嵌入 Explorer 桌面，接管前持久化原图标状态并启动恢复守护。正常退出恢复原状态，主进程异常退出后由守护或下一次启动处理恢复记录。程序主要在主屏显示界面，副屏保留原壁纸；原生图标显隐属于 Shell 全局状态，因此副屏原图标也会隐藏。
+
+分区布局、引用、备忘和排班保存在本地 SQLite，偏好保存在 TOML。设置中心支持在线备份与恢复，恢复前自动保存当前数据。详细兼容边界见 [验证报告](docs/VALIDATION_REPORT.md)。
+
+## 快速开始
+
+1. 打开 [Releases](https://github.com/gloryhry/DeskWeave/releases/latest)，下载 `DeskWeave-win-x64.zip`。
+2. 解压到固定位置，运行 `DeskWeave.exe`。支持 Windows 10／11 x64，无需安装额外 Web 运行时。
+3. 首次普通运行打开设置中心；按需创建分区、调整主题、壁纸和排班。首次默认启用当前用户开机自启，可在“常规与备份”中关闭。
+4. 使用托盘菜单打开设置、刷新文件；退出时选择 **“恢复系统图标并退出”**。
+
+更换 EXE 目录后，普通运行会更新已启用的自启路径。关闭自启的偏好会持续保留。
+
+### 预览与命令行
 
 ```powershell
-# 独立预览，不隐藏系统图标、不修改启动项、不自动联网
-.\dist\bizhi-win-x64\bizhi.exe --preview --no-autostart --profile ".tools\preview-profile"
-# 8 秒后自动退出的预览冒烟
-.\dist\bizhi-win-x64\bizhi.exe --smoke-test --no-autostart --profile ".tools\smoke-profile"
+# 独立预览，不接管系统图标、不修改启动项、不自动联网
+.\DeskWeave.exe --preview --no-autostart --profile .\preview-profile
+
+# 初始化、绘制与正常退出的约 8 秒冒烟检查
+.\DeskWeave.exe --smoke-test --no-autostart --profile .\smoke-profile
 ```
 
 | 参数 | 作用 |
 | --- | --- |
-| `--preview` | 独立窗口预览；不接管图标、不写自启、不自动联网。操作仍可写入所选 profile。 |
-| `--smoke-test` | 预览模式，打开设置并在约 8 秒后正常退出。 |
-| `--offline` | 禁止同步网络请求，继续使用本地缓存。 |
+| `--preview` | 独立窗口预览，不接管图标、不写自启、不自动联网；仍会读写所选 profile。 |
+| `--smoke-test` | 预览模式，打开设置并在约 8 秒后退出。 |
+| `--offline` | 禁止同步网络请求，使用已有本地缓存。 |
+| `--no-autostart` | 跳过系统启动项写入；普通模式仍会接管桌面。 |
+| `--profile <目录>` | 指定配置、数据库、日志和壁纸缓存目录。 |
+| `--diagnose` | 在数据目录生成诊断后退出；宿主探测可能请求 Explorer 创建桌面层。 |
+| `--restore-desktop` | 按恢复记录还原图标原始状态，不覆盖活动接管会话。 |
+| `--recovery-file <文件>` | 为恢复命令指定自定义 profile 的恢复记录。 |
 | `--host-smoke-test` | 真实接管桌面并在约 8 秒后退出；不写自启、不自动联网。 |
-| `--no-autostart` | 跳过系统启动项写入；本身不关闭桌面接管。 |
-| `--profile <目录>` | 指定数据库、配置、日志和壁纸缓存目录。 |
-| `--diagnose` | 在所选数据目录生成诊断文件后退出；宿主探测可能请求 Explorer 创建桌面层。 |
-| `--restore-desktop` | 使用恢复记录还原原生图标原始可见状态，不覆盖活动接管会话。 |
 
-### 退出与恢复
+### 退出与桌面恢复
 
-使用托盘“恢复系统图标并退出”。程序接管前持久化原图标状态并启动恢复守护，守护就绪后才隐藏图标。正常退出恢复原状态；异常退出后由守护或下一次正常启动处理未完成事务。
+优先通过托盘正常退出。需要手动处理遗留恢复记录时：
 
 ```powershell
-# 默认数据目录
-.\dist\bizhi-win-x64\bizhi.exe --restore-desktop
-# 自定义 profile 的恢复记录
-.\dist\bizhi-win-x64\bizhi.exe --restore-desktop --recovery-file "C:\MyBizhiData\desktop-recovery.json"
+.\DeskWeave.exe --restore-desktop
+# 自定义 profile 的恢复记录（示例目录）
+.\DeskWeave.exe --restore-desktop --recovery-file "C:\DeskWeaveData\desktop-recovery.json"
 ```
 
-恢复不重排或搬动用户文件；原本隐藏图标时仍恢复为隐藏。若同时结束主程序与守护、Explorer 持续不可用或恢复记录损坏，可能需后续启动或手动恢复；恢复前应保留事务记录。
+恢复不搬动文件，也不重排原生图标；原本隐藏图标时仍恢复为隐藏。若同时结束主程序与守护、Explorer 持续不可用或恢复记录损坏，可能需要后续启动或手动恢复，应保留恢复记录。
 
-## 数据与备份
+## 数据、备份与旧版迁移
 
-| 内容 | 数据目录内位置 |
+默认数据目录：`%LOCALAPPDATA%\DeskWeave`。
+
+| 内容 | 位置 |
 | --- | --- |
-| 比例、主题、不透明度、日历和壁纸设置、自启偏好 | `config.toml` |
-| 分区引用/排序、笔记、待办、颜色、节假日缓存 | `bizhi.db`，运行时可能带 `-wal` / `-shm` |
-| 壁纸及缩略图 | `wallpapers\local`、`wallpapers\bing`、`wallpapers\bing\thumbs` |
-| 日志与诊断 | `bizhi.log`、`diagnostics.txt` |
+| 布局比例、主题、自启、日历与壁纸偏好 | `config.toml` |
+| 分区引用、排序、备忘、待办、倒计时、排班与节假日缓存 | `deskweave.db`（运行时可能有 `-wal`／`-shm`） |
+| 本地壁纸与 Bing 缓存 | `wallpapers\local`、`wallpapers\bing`、`wallpapers\bing\thumbs` |
+| 日志和诊断 | `deskweave.log`、`diagnostics.txt` |
 | 桌面恢复事务 | `desktop-recovery.json` |
+| 导入前的自动备份 | `backups\` |
 
-设置 → 常规与备份 → 导出备份，会在所选目录下创建带时间戳的文件夹，包含 SQLite 在线备份 `bizhi.db` 和 `config.toml`。导入时选择该文件夹内的数据库并确认；程序先保存恢复前的数据与配置到数据目录的 `backups` 子目录。成套备份会恢复配置，独立数据库备份也支持导入。配套配置会在替换数据库前解析和校验。
+在 **设置 → 常规与备份 → 导出备份** 中选择目录，程序生成带时间戳的备份文件夹，包含 SQLite 在线备份和配置。导入时选择数据库并确认；成套备份同时恢复配置，单独数据库备份也可导入，当前数据会先保存到 `backups`。
 
-在线备份包含已提交的 WAL 数据，不包含用户原文件和壁纸缓存；迁移电脑时原文件路径及图片应另行保留。运行期间直接复制单独 `.db` 文件不能代替在线备份。旧八色预设在首次运行时按位置一次性迁移，新自定义 HEX 颜色保留。
+备份包含已提交的 WAL 数据，**不包含用户原文件与壁纸缓存**。跨电脑迁移时还需保留原文件和图片；运行期间直接复制单独 `.db` 文件不能代替在线备份。
 
-## 构建与验证
+### 从旧版升级
 
-需要 Windows x64、Rust MSVC、Visual C++ 构建工具及 Windows SDK。本工作区存在 `.tools` 工具链时脚本加载对应环境；首轮依赖下载需要网络。已有依赖的离线构建可设置 `CARGO_NET_OFFLINE=true`。
+先从托盘退出旧版，再运行 DeskWeave。默认数据目录尚无新数据时，程序将 `%LOCALAPPDATA%\bizhi` 自动迁移至 `%LOCALAPPDATA%\DeskWeave`，重命名旧数据库及其 WAL／SHM 文件，修正缓存壁纸路径。已有 DeskWeave 数据会保留，发现新旧数据库冲突时会停止并提示确认，不会覆盖。
+
+使用 `--profile` 的旧目录支持原地数据库改名；旧版 `bizhi.db` 备份仍可导入。普通运行更新自启时会清理旧版启动项。迁移步骤支持中断后重试，旧版仍在运行时会提示先退出。
+
+## 构建与发布
+
+需要 Windows x64、Rust MSVC、Visual Studio C++ 构建工具及 Windows SDK。依赖由 [Cargo.lock](Cargo.lock) 锁定，首次构建需下载依赖。在 Developer PowerShell 中运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+# 可选：原生 Direct2D 图形测试，需要交互桌面及 GPU／WARP
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -NativeGraphics
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
-# 可选真实服务检查
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1 -LiveSync
 ```
 
-本轮通过 97 项单元/辅助工具测试（含自动避让布局、联动手势取消/拖回、目录文件枚举、日期标记与待办状态流转、空白随记清理、隐藏 Win32 EDIT 中文多行持久化和 Shell 位图转图标回归）、1 项显式启用的原生图形测试、1 项 144 DPI 模糊像素回读测试、严格 Clippy、格式检查、工作区编译检查和 Release 构建。依赖未新增，锁文件保持不变。预览冒烟在当前运行会话中因托盘注册失败而未完成，需在用户的 Windows 交互桌面复测。具体结果见 [验证报告](docs/VALIDATION_REPORT.md)。新建/移动/缩放的联动视觉、目录映射首屏、Win+D、Explorer 重启、混合 DPI、中文组合输入和全部真实拖放场景仍需新版实机验收。
+产物位于 `dist\`：`DeskWeave-win-x64\DeskWeave.exe`、`DeskWeave-win-x64.zip`、`DeskWeave-source.zip` 和 `SHA256SUMS.txt`。调试版本可使用 `build.ps1 -Debug`。详细环境、截图重建和可选验证见 [构建说明](docs/BUILD.md)。
 
-本次增加分区自动避让与尺寸联动：新建找空白/拆分、移动/缩放时邻区让位、比例变化和展开/恢复显示/启动时解冲突，取消手势恢复全部基线；目录映射在创建和恢复备份时立即载入，手动刷新也会更新。此前的启动残影清理保留：成功接管后短暂隐藏本程序的分区/日历/分界窗格，解除 Explorer 重绘裁剪，擦除并等待桌面合成后恢复显示；约 250 ms 后再做一次非拖动状态下的清理。不直接修改系统图标窗口的显隐或恢复机制。RustDesk 图标、分区局部重绘、设置输入框同步刷新、随记保存和日历可读性修复保留；启动残影与最终交互效果仍需在实际桌面确认。
+### GitHub Actions
 
-产物：便携目录 `dist\bizhi-win-x64`、便携 zip、源码 zip 和 SHA-256 清单。本轮 EXE 为 4,451,328 字节（约 4.25 MiB），SHA-256：`2fe5f26c837724ca06fb0f6449e7dc3b1ce607272fe9c2ce5042717e6f4af7f9`；压缩包摘要以 `dist\SHA256SUMS.txt` 为准。`build.ps1 -Debug` 可生成调试版本，标准环境准备见 [构建说明](docs/BUILD.md)。15–35 MB 常驻内存、空闲 CPU 0%、冷启动 <200 ms 是优化目标；新版的实际性能应单独测量，重构前采样不能直接沿用。
+- **CI**：推送到 `main`、提交 Pull Request 或手动触发后，自动执行格式检查、工作区测试、严格 Clippy 和 Windows x64 Release 构建，并上传便携包与校验清单。
+- **Release**：推送 `v*` 标签自动测试、构建并发布 GitHub Release，附带 EXE、便携 ZIP、源码 ZIP 和 SHA-256 清单。包含 `-` 的标签（如 `v0.2.0-beta.1`）标记为预发布。
+- **版本介绍**：优先使用 `CHANGELOG.md` 中对应版本的内容，否则从上一个标签以来的提交标题和正文提取新增功能、问题修复、优化及工程变更；首个版本使用全部提交历史，并附校验值和变更链接。建议提交使用 `feat:`、`fix:`、`perf:`、`docs:` 等前缀。
 
-## 工程与设计资源
+将代码提交并推送后，例如发布当前 `0.1.0` 版本：
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+仓库需允许工作流使用 `GITHUB_TOKEN` 写入 Releases。还可在 Actions 中手动选择已有标签重新执行发布。发布流程及维护方式见 [构建说明](docs/BUILD.md)。
+
+## 工程结构与文档
 
 ```text
-apps/desktop/src/   theme / layout / widgets / native，以及模块化 app
-crates/core/        配置、SQLite、日历、壁纸与节假日同步
-crates/win_host/    Explorer 宿主、系统信息、托盘、Shell、OLE、恢复守护
+apps/desktop/       Win32 应用、桌面分区、日历、备忘、倒计时与设置
+crates/core/        配置、SQLite、农历/节日、排班、批量待办与同步
+crates/win_host/    Explorer 宿主、恢复守护、Shell、OLE 和托盘
 crates/render/      Direct2D / DirectWrite / DirectComposition / WIC
-scripts/           构建、环境与验证脚本
-ui/                六张视觉参考 JPG 及早期架构/布局 SVG
+scripts/           构建、测试、截图和版本介绍生成
+.github/           CI、Tag 自动发布和 Release 分类配置
+docs/screenshots/  脱敏演示数据的真实运行截图
+ui/                历史视觉设计参考与架构示意图
 ```
 
-- [UI 与交互规范](docs/UI_DESIGN_SPEC.md)
+- [构建与发布说明](docs/BUILD.md)
 - [技术设计](docs/TECHNICAL_DESIGN.md)
-- [验证报告](docs/VALIDATION_REPORT.md)
-- [架构参考图](ui/architecture.svg) · [早期布局线框](ui/desktop_layout.svg)
+- [UI 与交互规范](docs/UI_DESIGN_SPEC.md)
+- [验证报告与实机验收边界](docs/VALIDATION_REPORT.md)
+- [架构参考图](ui/architecture.svg)
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。发布包附带 `THIRD_PARTY_NOTICES.txt`，列出静态链接依赖的许可声明。

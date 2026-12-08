@@ -11,11 +11,11 @@ try {
     & cargo clippy --workspace --all-targets --locked -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
     if ($NativeGraphics) {
-        & cargo test -p bizhi-render --test native_smoke --locked -- --ignored
+        & cargo test -p deskweave-render --test native_smoke --locked -- --ignored
         if ($LASTEXITCODE -ne 0) { throw 'Native graphics smoke test failed' }
     }
     if ($LiveSync) {
-        & cargo run -p bizhi-core --example sync_check --locked -- target/live-sync-check
+        & cargo run -p deskweave-core --example sync_check --locked -- target/live-sync-check
         if ($LASTEXITCODE -ne 0) { throw 'Live network check failed' }
     }
 } finally { Pop-Location }

@@ -5,13 +5,13 @@ use crate::{
     widgets::{self, ButtonKind, WidgetState},
 };
 use anyhow::{Context, Result, anyhow};
-use bizhi_core::*;
-use bizhi_render::{
+use chrono::{Datelike, Local, NaiveDate};
+use deskweave_core::*;
+use deskweave_render::{
     Canvas, Color, FontWeight, Glyph, PreparedImage, Rect as R, TextAlign, TextStyle, VAlign,
     prepare_background,
 };
-use bizhi_win_host as host;
-use chrono::{Datelike, Local, NaiveDate};
+use deskweave_win_host as host;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -35,7 +35,7 @@ mod memo;
 mod partition;
 mod settings;
 
-const CLASS: PCWSTR = w!("bizhi.Native.Window");
+const CLASS: PCWSTR = w!("DeskWeave.Native.Window");
 const TRAY: u32 = WM_APP + 10;
 const WORK: u32 = WM_APP + 11;
 const SHELL_CHANGED: u32 = WM_APP + 14;
@@ -110,6 +110,84 @@ struct SplitBaseline {
     workspace: R,
     partitions: Vec<(i64, layout::PartitionBox)>,
 }
+#[derive(Clone, Debug, Default)]
+struct DemoOptions {
+    desktop_dir: Option<PathBuf>,
+    scene: Option<String>,
+    date: Option<NaiveDate>,
+    duration_ms: Option<u32>,
+    path_aliases: Vec<(String, String)>,
+}
+
+impl DemoOptions {
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut options = Self::default();
+        let mut index = 1;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--demo-desktop" if index + 1 < args.len() => {
+                    options.desktop_dir = Some(PathBuf::from(&args[index + 1]));
+                    index += 2;
+                }
+                "--demo-scene" if index + 1 < args.len() => {
+                    options.scene = Some(args[index + 1].clone());
+                    index += 2;
+                }
+                "--demo-date" if index + 1 < args.len() => {
+                    options.date = NaiveDate::parse_from_str(&args[index + 1], "%Y-%m-%d").ok();
+                    index += 2;
+                }
+                "--demo-duration-ms" if index + 1 < args.len() => {
+                    options.duration_ms = args[index + 1].parse().ok();
+                    index += 2;
+                }
+                "--demo-path-alias" if index + 1 < args.len() => {
+                    if let Some((real, display)) = args[index + 1].split_once('=')
+                        && !real.is_empty()
+                    {
+                        options
+                            .path_aliases
+                            .push((real.to_owned(), display.to_owned()));
+                    }
+                    index += 2;
+                }
+                _ => index += 1,
+            }
+        }
+        let active = options.desktop_dir.is_some()
+            || options.scene.is_some()
+            || options.date.is_some()
+            || options.duration_ms.is_some()
+            || !options.path_aliases.is_empty();
+        active.then_some(options)
+    }
+
+    fn display_path(&self, raw: &str) -> String {
+        let normalize = |value: &str| value.replace('/', "\\").trim_end_matches('\\').to_owned();
+        let normalized_raw = raw.replace('/', "\\");
+        let lower_raw = normalized_raw.to_ascii_lowercase();
+        for (real, display) in &self.path_aliases {
+            let prefix = normalize(real);
+            if prefix.is_empty() {
+                continue;
+            }
+            let lower_prefix = prefix.to_ascii_lowercase();
+            if lower_raw == lower_prefix {
+                return normalize(display);
+            }
+            if lower_raw.starts_with(&lower_prefix)
+                && normalized_raw
+                    .as_bytes()
+                    .get(prefix.len())
+                    .is_some_and(|byte| *byte == b'\\')
+            {
+                return format!("{}{}", normalize(display), &normalized_raw[prefix.len()..]);
+            }
+        }
+        raw.to_owned()
+    }
+}
+
 struct App {
     paths: AppPaths,
     config: AppConfig,
@@ -159,6 +237,7 @@ struct App {
     receiver: mpsc::Receiver<WorkResult>,
     status: String,
     preview: bool,
+    demo: Option<DemoOptions>,
     no_autostart: bool,
     offline: bool,
     desktop_frames: u64,
@@ -207,7 +286,7 @@ fn compare_shell_items(a: &host::ShellItem, b: &host::ShellItem) -> std::cmp::Or
         .then_with(|| a.parsing_name.cmp(&b.parsing_name))
 }
 
-fn reference_shell_item(reference: &bizhi_core::ShellItem) -> host::ShellItem {
+fn reference_shell_item(reference: &deskweave_core::ShellItem) -> host::ShellItem {
     let file_path = if reference.parsing_name.starts_with("::") {
         None
     } else {
@@ -247,12 +326,12 @@ fn read_folder_items(path: &std::path::Path) -> Vec<host::ShellItem> {
 
 fn log(paths: &AppPaths, message: &str) {
     use std::io::Write;
-    let file = paths.root.join("bizhi.log");
+    let file = paths.root.join("deskweave.log");
     if std::fs::metadata(&file)
         .map(|m| m.len() > 1_000_000)
         .unwrap_or(false)
     {
-        let _ = std::fs::rename(&file, paths.root.join("bizhi.previous.log"));
+        let _ = std::fs::rename(&file, paths.root.join("deskweave.previous.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -271,28 +350,33 @@ pub fn run() -> Result<()> {
         .position(|a| a == "--profile")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
-    let paths = if let Some(p) = profile {
+    let preview = args.iter().any(|s| s == "--preview" || s == "--smoke-test");
+    let demo = preview.then(|| DemoOptions::parse(&args)).flatten();
+    let host_smoke = args.iter().any(|s| s == "--host-smoke-test");
+    let no_autostart = preview || host_smoke || args.iter().any(|s| s == "--no-autostart");
+    let paths = if let Some(p) = &profile {
         AppPaths::at(p)
     } else {
         AppPaths::discover()?
     };
-    paths.ensure()?;
-    let _ole = hr(host::OleApartment::initialize())?;
-    let preview = args.iter().any(|s| s == "--preview" || s == "--smoke-test");
-    let host_smoke = args.iter().any(|s| s == "--host-smoke-test");
-    let no_autostart = preview || host_smoke || args.iter().any(|s| s == "--no-autostart");
-    let mutex_name = if preview {
-        "Local\\bizhi.preview"
+    let legacy_root = if profile.is_none() {
+        AppPaths::legacy_default_root()
     } else {
-        "Local\\bizhi.desktop"
+        None
+    };
+    let _ole = hr(host::OleApartment::initialize())?;
+    let mutex_name = if preview {
+        "Local\\DeskWeave.preview"
+    } else {
+        "Local\\DeskWeave.desktop"
     };
     let Some(_single) = hr(host::SingleInstance::acquire(mutex_name))? else {
         if !args.iter().any(|s| s == "--autostart") {
             unsafe {
                 let title = if preview {
-                    w!("bizhi preview controller")
+                    w!("DeskWeave preview controller")
                 } else {
-                    w!("bizhi controller")
+                    w!("DeskWeave controller")
                 };
                 let existing = FindWindowW(CLASS, title);
                 if let Ok(hwnd) = existing {
@@ -302,6 +386,26 @@ pub fn run() -> Result<()> {
         }
         return Ok(());
     };
+    let _legacy_single = if !preview {
+        Some(
+            hr(host::SingleInstance::acquire("Local\\bizhi.desktop"))?.ok_or_else(|| {
+                anyhow!("检测到旧版 bizhi 正在运行，请先从托盘退出旧版程序后再启动 DeskWeave")
+            })?,
+        )
+    } else {
+        None
+    };
+    if !preview
+        && let Some(old_root) = legacy_root.as_deref()
+        && old_root.join("desktop-recovery.json").exists()
+    {
+        hr(host::recover_pending_desktop(
+            &old_root.join("desktop-recovery.json"),
+        ))
+        .context("恢复旧版桌面接管状态失败")?;
+    }
+    migrate_legacy_dir(legacy_root.as_deref(), &paths.root)?;
+    paths.ensure()?;
     if !preview {
         hr(host::recover_pending_desktop(
             &paths.root.join("desktop-recovery.json"),
@@ -310,6 +414,9 @@ pub fn run() -> Result<()> {
     }
     let config = AppConfig::load(&paths)?;
     let store = Store::open(&paths.database)?;
+    if let Some(old_root) = legacy_root.as_deref() {
+        store.rewrite_state_path_prefix("bing_current_path", old_root, &paths.root)?;
+    }
     store.migrate_palette_v2()?;
     let newly_created = store.partitions()?.is_empty();
     if newly_created {
@@ -318,7 +425,8 @@ pub fn run() -> Result<()> {
     let monitor = hr(host::primary_monitor())?;
     if args.iter().any(|s| s == "--diagnose") {
         let report = format!(
-            "bizhi 0.1.0\n主屏: {:?}\n桌面宿主: {}\n分区数: {}\n预期自启: {}\n注册自启: {}\n",
+            "DeskWeave {}\n主屏: {:?}\n桌面宿主: {}\n分区数: {}\n预期自启: {}\n注册自启: {}\n",
+            env!("CARGO_PKG_VERSION"),
             monitor,
             host::DesktopHost::discover().is_ok(),
             store.partitions()?.len(),
@@ -394,6 +502,7 @@ pub fn run() -> Result<()> {
             receiver,
             status: "正在初始化桌面…".into(),
             preview,
+            demo,
             no_autostart,
             offline: host_smoke || args.iter().any(|s| s == "--offline"),
             desktop_frames: 0,
@@ -420,9 +529,9 @@ pub fn run() -> Result<()> {
             WS_EX_TOOLWINDOW,
             CLASS,
             if preview {
-                w!("bizhi preview controller")
+                w!("DeskWeave preview controller")
             } else {
-                w!("bizhi controller")
+                w!("DeskWeave controller")
             },
             WS_OVERLAPPED,
             0,
@@ -440,7 +549,7 @@ pub fn run() -> Result<()> {
             1,
             TRAY,
             icon,
-            "壁纸工作台 · 分区日历壁纸",
+            "DeskWeave · 桌面分区与日历壁纸",
         )) {
             Ok(tray) => app.tray = Some(tray),
             Err(error) if preview || host_smoke => {
@@ -448,7 +557,11 @@ pub fn run() -> Result<()> {
             }
             Err(error) => return Err(error),
         }
-        app.desktop = hr(host::enumerate_desktop_items())?;
+        app.desktop = if let Some(dir) = app.demo.as_ref().and_then(|d| d.desktop_dir.as_deref()) {
+            read_folder_items(dir)
+        } else {
+            hr(host::enumerate_desktop_items())?
+        };
         app.countdown_ui.events = app.store.countdown_events()?;
         app.refresh_files()?;
         app.wallpaper = match app.config.wallpaper.source {
@@ -484,6 +597,7 @@ pub fn run() -> Result<()> {
         app.schedule_midnight();
         app.setup_file_watches()?;
         app.queue_refresh();
+        app.apply_demo_scene()?;
         if args.iter().any(|s| s == "--smoke-test") || host_smoke {
             SetTimer(Some(app.controller), 99, 8_000, None);
             app.open_settings()?;
@@ -525,6 +639,95 @@ pub fn run() -> Result<()> {
 }
 
 impl App {
+    pub(super) fn display_demo_path(&self, raw: &str) -> String {
+        self.demo
+            .as_ref()
+            .map_or_else(|| raw.to_owned(), |demo| demo.display_path(raw))
+    }
+
+    fn apply_demo_scene(&mut self) -> Result<()> {
+        let Some(demo) = self.demo.clone() else {
+            return Ok(());
+        };
+        if let Some(ms) = demo.duration_ms {
+            unsafe {
+                SetTimer(Some(self.controller), 99, ms.max(500), None);
+            }
+        }
+        let Some(scene) = demo.scene.as_deref() else {
+            return Ok(());
+        };
+        match scene {
+            "desktop" => {
+                self.year_view = false;
+                self.countdown_ui.expanded = false;
+                self.update_calendar_layout()?;
+            }
+            "memo" => {
+                let date = demo.date.unwrap_or_else(|| Local::now().date_naive());
+                self.year_view = false;
+                self.year = date.year();
+                self.month = date.month();
+                self.countdown_ui.expanded = true;
+                self.update_calendar_layout()?;
+                self.memo_pinned = true;
+                self.open_memo(Some(date))?;
+            }
+            "year" => {
+                self.year_view = true;
+                self.update_calendar_layout()?;
+            }
+            "dark" => {
+                self.year_view = false;
+                self.countdown_ui.expanded = true;
+                self.update_calendar_layout()?;
+            }
+            "settings-partitions" => {
+                self.settings_page = 1;
+                self.open_settings()?;
+            }
+            "settings-calendar" => {
+                self.settings_page = 2;
+                self.open_settings()?;
+            }
+            _ => {}
+        }
+        self.apply_demo_z_order(scene);
+        Ok(())
+    }
+
+    fn apply_demo_z_order(&self, scene: &str) {
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if scene.starts_with("settings-") {
+                if let Some(hwnd) = self.window(SETTINGS) {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return;
+            }
+            if let Some(hwnd) = self.window(BG) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+            for pane in self.panes.iter().filter(|pane| pane.kind >= PART) {
+                let _ = SetWindowPos(pane.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+            for kind in [DIV, CAL] {
+                if let Some(hwnd) = self.window(kind) {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                }
+            }
+            if !self.year_view
+                && let Some(hwnd) = self.window(COUNTDOWN)
+            {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+            if let Some(hwnd) = self.window(MEMO) {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
     pub(super) fn theme(&self) -> Theme {
         Theme::resolve(
             self.config.theme_mode,
@@ -962,7 +1165,7 @@ impl App {
                 continue;
             }
             let pid = part.id;
-            let hwnd = self.new_pane(kind, &format!("壁纸工作台 {}", part.title), pr, false)?;
+            let hwnd = self.new_pane(kind, &format!("DeskWeave {}", part.title), pr, false)?;
             if let Some(host) = &mut self.host {
                 self.attachments
                     .push(hr(host.attach_interactive(hwnd, pr))?);
@@ -1183,7 +1386,7 @@ impl App {
         // The system wallpaper is already supplied by Explorer. Avoid allocating a
         // full-screen composition swap chain until an app wallpaper is selected.
         if self.preview || self.config.wallpaper.source != WallpaperSource::System {
-            let bg = self.new_pane(BG, "壁纸工作台 壁纸", mr, false)?;
+            let bg = self.new_pane(BG, "DeskWeave 壁纸", mr, false)?;
             if let Some(h) = &mut self.host {
                 self.attachments.push(hr(h.attach_background(bg, mr))?);
             }
@@ -1210,7 +1413,7 @@ impl App {
             zones.calendar_month
         };
         let cr = self.visual_screen_rect(calendar, true);
-        let cal = self.new_pane(CAL, "壁纸工作台 日历", cr, false)?;
+        let cal = self.new_pane(CAL, "DeskWeave 日历", cr, false)?;
         if let Some(h) = &mut self.host {
             self.attachments.push(hr(h.attach_interactive(cal, cr))?);
         }
@@ -1223,7 +1426,7 @@ impl App {
             zones.countdown_collapsed
         };
         let countdown_rect = self.visual_screen_rect(countdown_bounds, true);
-        let countdown = self.new_pane(COUNTDOWN, "壁纸工作台 倒计时", countdown_rect, false)?;
+        let countdown = self.new_pane(COUNTDOWN, "DeskWeave 倒计时", countdown_rect, false)?;
         if let Some(h) = &mut self.host {
             self.attachments
                 .push(hr(h.attach_interactive(countdown, countdown_rect))?);
@@ -1234,7 +1437,7 @@ impl App {
             let _ = ShowWindow(countdown, SW_SHOWNOACTIVATE);
         }
         let dr = self.visual_screen_rect(zones.splitter, false);
-        let div = self.new_pane(DIV, "壁纸工作台 分界", dr, false)?;
+        let div = self.new_pane(DIV, "DeskWeave 分界", dr, false)?;
         if let Some(h) = &mut self.host {
             self.attachments.push(hr(h.attach_interactive(div, dr))?);
         }
@@ -1425,13 +1628,17 @@ impl App {
     fn setup_file_watches(&mut self) -> Result<()> {
         use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
         let mut paths = vec![];
-        for folder in [FOLDERID_Desktop, FOLDERID_PublicDesktop] {
-            unsafe {
-                if let Ok(path) = SHGetKnownFolderPath(&folder, KNOWN_FOLDER_FLAG(0), None) {
-                    let value = path.to_string().ok();
-                    CoTaskMemFree(Some(path.0.cast()));
-                    if let Some(value) = value {
-                        paths.push(PathBuf::from(value));
+        if let Some(dir) = self.demo.as_ref().and_then(|d| d.desktop_dir.as_ref()) {
+            paths.push(dir.clone());
+        } else {
+            for folder in [FOLDERID_Desktop, FOLDERID_PublicDesktop] {
+                unsafe {
+                    if let Ok(path) = SHGetKnownFolderPath(&folder, KNOWN_FOLDER_FLAG(0), None) {
+                        let value = path.to_string().ok();
+                        CoTaskMemFree(Some(path.0.cast()));
+                        if let Some(value) = value {
+                            paths.push(PathBuf::from(value));
+                        }
                     }
                 }
             }
@@ -1508,7 +1715,9 @@ impl App {
         }
         // Namespace-level changes cover system icons and icon association updates.
         unsafe {
-            if let Ok(pidl) = SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32) {
+            if self.demo.is_none()
+                && let Ok(pidl) = SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32)
+            {
                 let entry = SHChangeNotifyEntry {
                     pidl,
                     fRecursive: BOOL(0),
@@ -1528,7 +1737,7 @@ impl App {
             }
         }
         self.watched_paths = paths;
-        if self.shell_registrations.is_empty() {
+        if self.shell_registrations.is_empty() && self.demo.is_none() {
             return Err(anyhow!("无法注册桌面文件变更通知，可从托盘手动刷新"));
         }
         Ok(())
@@ -1574,10 +1783,15 @@ impl App {
         };
         let tx = self.sender.clone();
         let hwnd = self.controller.0 as usize;
+        let demo_desktop = self.demo.as_ref().and_then(|d| d.desktop_dir.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<WorkResult> {
                 let _ole = hr(host::OleApartment::initialize())?;
-                let desktop = hr(host::enumerate_desktop_items())?;
+                let desktop = if let Some(dir) = demo_desktop.as_deref() {
+                    read_folder_items(dir)
+                } else {
+                    hr(host::enumerate_desktop_items())?
+                };
                 let mut folders = HashMap::new();
                 for p in parts {
                     if p.kind == PartitionKind::Folder {
@@ -2033,7 +2247,13 @@ impl App {
                         self.config.save(&self.paths)?;
                     }
                     6 => {
-                        self.desktop = hr(host::enumerate_desktop_items())?;
+                        self.desktop = if let Some(dir) =
+                            self.demo.as_ref().and_then(|d| d.desktop_dir.as_deref())
+                        {
+                            read_folder_items(dir)
+                        } else {
+                            hr(host::enumerate_desktop_items())?
+                        };
                         self.refresh_files()?;
                         self.queue_refresh();
                     }
@@ -2789,7 +3009,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                 1,
                                 TRAY,
                                 icon,
-                                "壁纸工作台 · 分区日历壁纸",
+                                "DeskWeave · 桌面分区与日历壁纸",
                             ))?);
                         }
                         app.clear_file_watches();
@@ -2831,6 +3051,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn demo_path_alias_masks_case_insensitive_prefixes_only() {
+        let demo = DemoOptions {
+            path_aliases: vec![(
+                r"C:\Temp\Demo-Project".into(),
+                r"C:\Users\Demo\Documents\Projects".into(),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            demo.display_path(r"c:/temp/demo-project/sub/spec.md"),
+            r"C:\Users\Demo\Documents\Projects\sub\spec.md"
+        );
+        assert_eq!(
+            demo.display_path(r"C:\Temp\Demo-Project"),
+            r"C:\Users\Demo\Documents\Projects"
+        );
+        assert_eq!(
+            demo.display_path(r"C:\Temp\Demo-Project-Other\a.txt"),
+            r"C:\Temp\Demo-Project-Other\a.txt"
+        );
     }
 
     #[test]

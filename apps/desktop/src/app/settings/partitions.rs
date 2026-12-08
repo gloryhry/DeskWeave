@@ -174,7 +174,7 @@ impl App {
                 },
             );
             let detail = if let Some(path) = &partition.target_path {
-                path.clone()
+                self.display_demo_path(path)
             } else if partition.id == 1 {
                 "桌面文件与快捷方式".to_owned()
             } else {

@@ -34,7 +34,7 @@ pub fn error_box(s: &str) {
         MessageBoxW(
             None,
             &HSTRING::from(s),
-            w!("壁纸工作台"),
+            w!("DeskWeave"),
             MB_OK | MB_ICONERROR,
         );
     }

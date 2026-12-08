@@ -62,6 +62,7 @@ pub(super) enum SettingsAction {
     Theme(u32),
     ToggleLunar,
     ToggleTerms,
+    ToggleFestivals,
     ToggleWeekStart,
     SyncHolidays,
     ScheduleMode(u32),
@@ -309,7 +310,7 @@ impl App {
         let top = work.top + (work.height() - height) / 2;
         let hwnd = self.new_pane(
             SETTINGS,
-            "壁纸工作台 · 设置中心",
+            "DeskWeave · 设置中心",
             host::Rect {
                 left,
                 top,
@@ -536,7 +537,7 @@ impl App {
         c.line(SIDEBAR, 0.0, SIDEBAR, height, 1.0, theme.divider);
         label(
             c,
-            "壁纸工作台",
+            "DeskWeave",
             rect(24.0, 26.0, 200.0, 58.0),
             21.0,
             FontWeight::SemiBold,
@@ -580,7 +581,7 @@ impl App {
         }
         label(
             c,
-            "壁纸工作台",
+            "DeskWeave",
             rect(24.0, height - 67.0, 193.0, height - 44.0),
             13.0,
             FontWeight::Medium,
@@ -820,6 +821,7 @@ impl App {
             action,
             SettingsAction::ToggleLunar
                 | SettingsAction::ToggleTerms
+                | SettingsAction::ToggleFestivals
                 | SettingsAction::ToggleWeekStart
         );
         if let Some(hwnd) = self.window(SETTINGS)
@@ -876,6 +878,9 @@ impl App {
         }
         self.build_settings()?;
         if affects_calendar && let Some(hwnd) = self.window(CAL) {
+            self.invalidate_hwnd(hwnd);
+        }
+        if affects_calendar && let Some(hwnd) = self.window(MEMO) {
             self.invalidate_hwnd(hwnd);
         }
         self.invalidate_settings();

@@ -127,7 +127,7 @@ fn title_style() -> TextStyle {
 /// long title to a fixed two-line row. The list viewport, not the row, clips it.
 fn countdown_row_height(title: &str, title_width: f32) -> f32 {
     let measured =
-        bizhi_render::measure_wrapped_text_height(title, title_width.max(1.0), title_style());
+        deskweave_render::measure_wrapped_text_height(title, title_width.max(1.0), title_style());
     countdown_row_height_from_title(measured)
 }
 
@@ -141,7 +141,7 @@ fn countdown_row_height_from_title(title_h: f32) -> f32 {
 }
 
 fn editor_title_frame_height(title: &str, edit_width: f32) -> f32 {
-    let measured = bizhi_render::measure_wrapped_text_height(
+    let measured = deskweave_render::measure_wrapped_text_height(
         title,
         edit_width.max(1.0),
         TextStyle {

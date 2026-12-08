@@ -1,0 +1,14 @@
+changelog:
+  exclude:
+    labels: [ignore-for-release]
+  categories:
+    - title: '✨ 新增功能'
+      labels: [enhancement, feature]
+    - title: '🐛 问题修复'
+      labels: [bug, fix]
+    - title: '⚡ 优化与重构'
+      labels: [performance, refactor]
+    - title: '📝 文档与工程'
+      labels: [documentation, ci, build, test, chore]
+    - title: '📌 其他变更'
+      labels: ['*']

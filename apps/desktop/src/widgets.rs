@@ -1,7 +1,7 @@
 //! Stateless custom-painted controls. Interaction belongs to their owning pane.
 
 use crate::{layout, theme::Theme};
-use bizhi_render::{Canvas, Color, FontWeight, Glyph, Rect, TextAlign, TextStyle, VAlign};
+use deskweave_render::{Canvas, Color, FontWeight, Glyph, Rect, TextAlign, TextStyle, VAlign};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WidgetState {

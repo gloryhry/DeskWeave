@@ -57,53 +57,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "bizhi"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bizhi-core",
- "bizhi-render",
- "bizhi-win-host",
- "chrono",
- "serde_json",
- "windows",
-]
-
-[[package]]
-name = "bizhi-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "image",
- "lunar_rust",
- "rusqlite",
- "serde",
- "serde_json",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "bizhi-render"
-version = "0.1.0"
-dependencies = [
- "image",
- "windows",
- "windows-numerics",
-]
-
-[[package]]
-name = "bizhi-win-host"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -248,6 +201,53 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+
+[[package]]
+name = "deskweave"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "deskweave-core",
+ "deskweave-render",
+ "deskweave-win-host",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "deskweave-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "image",
+ "lunar_rust",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "deskweave-render"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
+name = "deskweave-win-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "displaydoc"

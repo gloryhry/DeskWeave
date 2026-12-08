@@ -1,8 +1,9 @@
 [package]
-name = "bizhi-render"
-version = "0.1.0"
-edition = "2024"
-description = "Event-driven native Direct2D and DirectComposition renderer for bizhi"
+name = "deskweave-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Event-driven native Direct2D and DirectComposition renderer for DeskWeave"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["webp"] }

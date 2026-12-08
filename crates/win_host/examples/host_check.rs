@@ -1,14 +1,14 @@
 //! Read-only desktop inspection. This example never calls DesktopHost::discover,
-//! sends 0x052c, changes HWND relationships, toggles icons, or starts bizhi.
+//! sends 0x052c, changes HWND relationships, toggles icons, or starts DeskWeave.
 //!
-//! cargo run -p bizhi-win-host --example host_check -- --snapshot before.json
-//! cargo run -p bizhi-win-host --example host_check -- --compare before.json
-//! cargo run -p bizhi-win-host --example host_check -- --expect-hidden true
+//! cargo run -p deskweave-win-host --example host_check -- --snapshot before.json
+//! cargo run -p deskweave-win-host --example host_check -- --compare before.json
+//! cargo run -p deskweave-win-host --example host_check -- --expect-hidden true
 //! Optional --recovery-file PATH reports marker metadata for an isolated profile.
 
 #![cfg(windows)]
 
-use bizhi_win_host::{desktop_icons_hidden, primary_monitor, OleApartment};
+use deskweave_win_host::{desktop_icons_hidden, primary_monitor, OleApartment};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -116,7 +116,8 @@ fn interesting(class: &str) -> bool {
     matches!(
         class,
         "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
-    ) || class.starts_with("bizhi")
+    ) || class.starts_with("DeskWeave")
+        || class.starts_with("bizhi")
 }
 
 fn read_window(window: HWND, class: String) -> WindowInfo {

@@ -1,10 +1,11 @@
 [package]
-name = "bizhi-win-host"
-version = "0.1.0"
+name = "deskweave-win-host"
+version.workspace = true
+license.workspace = true
 edition = "2021"
 
 [lib]
-name = "bizhi_win_host"
+name = "deskweave_win_host"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

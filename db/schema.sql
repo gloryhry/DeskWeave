@@ -1,4 +1,4 @@
--- bizhi schema v3. Coordinates are logical DIPs relative to the primary work area.
+-- DeskWeave schema v3. Coordinates are logical DIPs relative to the primary work area.
 -- Connections also enable foreign_keys, WAL and a bounded busy timeout.
 PRAGMA foreign_keys = ON;
 

@@ -1,6 +1,23 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubLabel {
+    Festival,
+    SolarTerm,
+    Lunar,
+}
+
+fn day_sub_label(day: &CalendarCell) -> (&str, SubLabel) {
+    if !day.festival.is_empty() {
+        (&day.festival, SubLabel::Festival)
+    } else if !day.solar_term.is_empty() {
+        (&day.solar_term, SubLabel::SolarTerm)
+    } else {
+        (&day.lunar, SubLabel::Lunar)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DayIndicator {
     TodoPending,
     TodoDone,
@@ -383,11 +400,7 @@ impl App {
                 ink,
             );
             if !mini {
-                let sub = if !day.solar_term.is_empty() {
-                    &day.solar_term
-                } else {
-                    &day.lunar
-                };
+                let (sub, kind) = day_sub_label(day);
                 let lunar_y = (y + ch - 22.5).max(number_y + number_h - 1.5);
                 c.text_styled(
                     sub,
@@ -400,10 +413,12 @@ impl App {
                     },
                     if !day.in_month {
                         alpha(theme.dimmed, 0.68)
-                    } else if !day.solar_term.is_empty() {
-                        theme.accent
                     } else {
-                        theme.muted
+                        match kind {
+                            SubLabel::Festival => theme.weekend_text,
+                            SubLabel::SolarTerm => theme.accent,
+                            SubLabel::Lunar => theme.muted,
+                        }
                     },
                 );
             }
@@ -574,6 +589,7 @@ mod tests {
             is_today: false,
             lunar: String::new(),
             solar_term: String::new(),
+            festival: String::new(),
             holiday: None,
             is_rest_day: false,
             badge: None,
@@ -583,6 +599,17 @@ mod tests {
             unfinished_todos: 0,
             completed_todos: 0,
         }
+    }
+
+    #[test]
+    fn sub_label_prefers_festival_then_term_then_lunar() {
+        let mut day = day();
+        day.lunar = "十五".into();
+        assert_eq!(day_sub_label(&day), ("十五", SubLabel::Lunar));
+        day.solar_term = "清明".into();
+        assert_eq!(day_sub_label(&day), ("清明", SubLabel::SolarTerm));
+        day.festival = "清明节".into();
+        assert_eq!(day_sub_label(&day), ("清明节", SubLabel::Festival));
     }
 
     #[test]

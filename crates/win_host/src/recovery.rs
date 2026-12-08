@@ -137,7 +137,7 @@ fn restore_record_using(
         return Ok(false);
     }
     if !force && process_alive(&record)? {
-        return Err("桌面仍由正在运行的 bizhi 进程管理，拒绝恢复其他活动会话".into());
+        return Err("桌面仍由正在运行的 DeskWeave 进程管理，拒绝恢复其他活动会话".into());
     }
     apply_flag(record.original_no_icons)?;
     fs::remove_file(path).map_err(|e| format!("图标已恢复，但未能清除恢复记录: {e}"))?;
@@ -265,7 +265,7 @@ impl Drop for DesktopTakeover {
 }
 
 fn start_guard(path: &Path, record: &RecoveryRecord) -> HostResult<Child> {
-    let name = format!("Local\\bizhi-guard-ready-{}", record.transaction);
+    let name = format!("Local\\DeskWeave-guard-ready-{}", record.transaction);
     let event_name = wide(&name);
     let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, event_name.as_ptr()) };
     if event.is_invalid() {
@@ -310,7 +310,7 @@ fn arg_value(arguments: &[std::ffi::OsString], key: &str) -> Option<std::ffi::Os
 fn default_recovery_path() -> HostResult<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|root| root.join("bizhi").join("desktop-recovery.json"))
+        .map(|root| root.join("DeskWeave").join("desktop-recovery.json"))
         .ok_or_else(|| "找不到 LOCALAPPDATA，无法确定桌面恢复记录目录".into())
 }
 
@@ -326,6 +326,14 @@ pub fn handle_maintenance_args() -> Option<i32> {
     let path = match arg_value(&arguments, "--recovery-file").map(PathBuf::from) {
         Some(path) => path,
         None => match default_recovery_path() {
+            Ok(path) if restore && !path.exists() => {
+                let legacy = std::env::var_os("LOCALAPPDATA").map(|root| {
+                    PathBuf::from(root)
+                        .join("bizhi")
+                        .join("desktop-recovery.json")
+                });
+                legacy.filter(|old| old.exists()).unwrap_or(path)
+            }
             Ok(path) => path,
             Err(_) => return Some(1),
         },
@@ -396,7 +404,7 @@ mod tests {
     }
     fn marker(original_no_icons: bool) -> TestRecord {
         let path = std::env::temp_dir().join(format!(
-            "bizhi-recovery-test-{}-{}.json",
+            "deskweave-recovery-test-{}-{}.json",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

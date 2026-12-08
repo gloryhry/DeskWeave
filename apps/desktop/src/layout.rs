@@ -1,6 +1,6 @@
 //! Desktop geometry in DIPs. Saved partition rectangles are workspace-local.
 
-use bizhi_render::Rect;
+use deskweave_render::Rect;
 
 pub const OUTER_MARGIN: f32 = 32.0;
 pub const CARD_SHADOW_PAD: f32 = 6.0;

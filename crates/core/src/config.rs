@@ -19,15 +19,19 @@ impl AppPaths {
         let root = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .context("找不到 LOCALAPPDATA，无法确定应用数据目录")?
-            .join("bizhi");
+            .join("DeskWeave");
         Ok(Self::at(root))
+    }
+
+    pub fn legacy_default_root() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("bizhi"))
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         Self {
             config: root.join("config.toml"),
-            database: root.join("bizhi.db"),
+            database: root.join("deskweave.db"),
             wallpapers: root.join("wallpapers"),
             root,
         }
@@ -41,6 +45,80 @@ impl AppPaths {
     }
 }
 
+/// Replace a Windows path prefix by components, never matching sibling names.
+pub fn replace_path_prefix(path: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
+    let mut remaining = path.components();
+    for expected in old_root.components() {
+        let actual = remaining.next()?;
+        if !actual
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    Some(new_root.join(remaining.as_path()))
+}
+
+/// Migrate an inactive legacy profile. The caller must hold the instance guards.
+/// Each phase is idempotent so an interrupted rename resumes on the next launch.
+pub fn migrate_legacy_dir(legacy_root: Option<&Path>, target_root: &Path) -> Result<()> {
+    let has_any_data = |root: &Path| {
+        ["deskweave.db", "bizhi.db", "config.toml"]
+            .iter()
+            .any(|name| root.join(name).exists())
+    };
+    if let Some(legacy) = legacy_root
+        && legacy != target_root
+        && legacy.is_dir()
+        && has_any_data(legacy)
+        && !has_any_data(target_root)
+    {
+        if target_root.exists() {
+            fs::remove_dir(target_root)
+                .context("DeskWeave 数据目录非空，已保留原目录，请确认后重试迁移")?;
+        }
+        if let Some(parent) = target_root.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(legacy, target_root)
+            .context("迁移旧版数据目录失败；如果旧版 bizhi 仍在运行或目录被占用，请关闭后重试")?;
+    }
+    if target_root.join("bizhi.db").exists() && target_root.join("deskweave.db").exists() {
+        bail!("数据目录同时存在 bizhi.db 与 deskweave.db，请手工确认保留的数据库文件");
+    }
+    // Sidecars precede the database: SQLite must never open the renamed DB
+    // before the corresponding committed WAL has reached its new filename.
+    for (old, new) in [
+        ("bizhi.db-wal", "deskweave.db-wal"),
+        ("bizhi.db-shm", "deskweave.db-shm"),
+        ("bizhi.db", "deskweave.db"),
+        ("bizhi.log", "deskweave.log"),
+        ("bizhi.previous.log", "deskweave.previous.log"),
+    ] {
+        let source = target_root.join(old);
+        let destination = target_root.join(new);
+        if source.exists() && !destination.exists() {
+            fs::rename(&source, &destination)
+                .with_context(|| format!("迁移旧文件 {old} 失败，请关闭旧版程序后重试"))?;
+        }
+    }
+    let paths = AppPaths::at(target_root);
+    if let Some(old_root) = legacy_root
+        && paths.config.is_file()
+    {
+        let mut config = AppConfig::load(&paths)?;
+        if let Some(image) = &config.wallpaper.local_image
+            && let Some(updated) = replace_path_prefix(image, old_root, target_root)
+        {
+            config.wallpaper.local_image = Some(updated);
+            config.save(&paths)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -52,6 +130,7 @@ pub struct AppConfig {
     pub week_starts_monday: bool,
     pub show_lunar: bool,
     pub show_solar_terms: bool,
+    pub show_festivals: bool,
     pub memo_width: Option<f32>,
     pub memo_height: Option<f32>,
     pub schedule: WorkScheduleConfig,
@@ -70,6 +149,7 @@ impl Default for AppConfig {
             week_starts_monday: true,
             show_lunar: true,
             show_solar_terms: true,
+            show_festivals: true,
             memo_width: None,
             memo_height: None,
             schedule: WorkScheduleConfig::default(),
@@ -297,6 +377,7 @@ mod tests {
     fn defaults_match_the_desktop_contract() {
         let config = AppConfig::default();
         assert!(config.auto_start);
+        assert!(config.show_festivals);
         assert_eq!(config.left_ratio, 0.68);
         assert_eq!(config.memo_width, None);
         assert_eq!(config.memo_height, None);
@@ -338,6 +419,7 @@ mod tests {
     #[test]
     fn memo_size_defaults_roundtrip_and_validation() {
         let legacy: AppConfig = toml::from_str("show_lunar = false").unwrap();
+        assert!(legacy.show_festivals);
         assert_eq!(legacy.memo_width, None);
         assert_eq!(legacy.memo_height, None);
         assert_eq!(legacy.schedule.mode, WorkScheduleMode::DoubleWeekend);
@@ -431,5 +513,160 @@ mod tests {
         config.left_ratio = 0.68;
         config.wallpaper.market = "zh-CN&idx=7".into();
         assert!(config.validate().is_err());
+    }
+
+    struct MigrationFixture(PathBuf);
+    impl MigrationFixture {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "deskweave-migration-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn legacy(&self) -> PathBuf {
+            self.0.join("bizhi")
+        }
+        fn target(&self) -> PathBuf {
+            self.0.join("DeskWeave")
+        }
+    }
+    impl Drop for MigrationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migration_fresh_install_has_no_side_effects() {
+        let fixture = MigrationFixture::new();
+        migrate_legacy_dir(Some(&fixture.legacy()), &fixture.target()).unwrap();
+        assert!(!fixture.target().exists());
+    }
+
+    #[test]
+    fn migration_moves_database_sidecars_logs_and_local_wallpaper() {
+        let fixture = MigrationFixture::new();
+        let old = fixture.legacy();
+        let new = fixture.target();
+        let paths = AppPaths::at(&old);
+        let mut config = AppConfig::default();
+        config.wallpaper.local_image = Some(old.join("wallpapers/local/sample.png"));
+        config.save(&paths).unwrap();
+        fs::write(config.wallpaper.local_image.as_ref().unwrap(), b"wallpaper").unwrap();
+        for name in [
+            "bizhi.db",
+            "bizhi.db-wal",
+            "bizhi.db-shm",
+            "bizhi.log",
+            "bizhi.previous.log",
+        ] {
+            fs::write(old.join(name), name).unwrap();
+        }
+        migrate_legacy_dir(Some(&old), &new).unwrap();
+        assert!(!old.exists());
+        for (a, b) in [
+            ("bizhi.db", "deskweave.db"),
+            ("bizhi.db-wal", "deskweave.db-wal"),
+            ("bizhi.db-shm", "deskweave.db-shm"),
+            ("bizhi.log", "deskweave.log"),
+            ("bizhi.previous.log", "deskweave.previous.log"),
+        ] {
+            assert_eq!(fs::read_to_string(new.join(b)).unwrap(), a);
+            assert!(!new.join(a).exists());
+        }
+        let updated = AppConfig::load(&AppPaths::at(&new)).unwrap();
+        assert_eq!(
+            updated.wallpaper.local_image,
+            Some(new.join("wallpapers/local/sample.png"))
+        );
+        assert_eq!(
+            fs::read(updated.wallpaper.local_image.unwrap()).unwrap(),
+            b"wallpaper"
+        );
+        migrate_legacy_dir(Some(&old), &new).unwrap();
+    }
+
+    #[test]
+    fn migration_resumes_after_directory_and_one_sidecar_were_moved() {
+        let fixture = MigrationFixture::new();
+        let old = fixture.legacy();
+        let new = fixture.target();
+        let mut config = AppConfig::default();
+        config.wallpaper.local_image = Some(old.join("wallpapers/local/demo.png"));
+        config.save(&AppPaths::at(&new)).unwrap();
+        fs::write(new.join("bizhi.db"), b"database").unwrap();
+        fs::write(new.join("deskweave.db-wal"), b"committed").unwrap();
+        fs::write(new.join("bizhi.db-shm"), b"shared").unwrap();
+        migrate_legacy_dir(Some(&old), &new).unwrap();
+        assert_eq!(
+            fs::read(new.join("deskweave.db-wal")).unwrap(),
+            b"committed"
+        );
+        assert!(new.join("deskweave.db").is_file());
+        assert!(new.join("deskweave.db-shm").is_file());
+        assert_eq!(
+            AppConfig::load(&AppPaths::at(&new))
+                .unwrap()
+                .wallpaper
+                .local_image,
+            Some(new.join("wallpapers/local/demo.png"))
+        );
+    }
+
+    #[test]
+    fn migration_refuses_mixed_databases_without_overwriting() {
+        let fixture = MigrationFixture::new();
+        let target = fixture.target();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("bizhi.db"), b"old").unwrap();
+        fs::write(target.join("deskweave.db"), b"new").unwrap();
+        assert!(migrate_legacy_dir(None, &target).is_err());
+        assert_eq!(fs::read(target.join("bizhi.db")).unwrap(), b"old");
+        assert_eq!(fs::read(target.join("deskweave.db")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn migration_does_not_replace_existing_new_profile() {
+        let fixture = MigrationFixture::new();
+        let old = fixture.legacy();
+        let new = fixture.target();
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("bizhi.db"), b"old").unwrap();
+        fs::write(new.join("deskweave.db"), b"new").unwrap();
+        migrate_legacy_dir(Some(&old), &new).unwrap();
+        assert_eq!(fs::read(old.join("bizhi.db")).unwrap(), b"old");
+        assert_eq!(fs::read(new.join("deskweave.db")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn migration_renames_custom_profile_in_place() {
+        let fixture = MigrationFixture::new();
+        fs::write(fixture.0.join("bizhi.db"), b"custom").unwrap();
+        migrate_legacy_dir(None, &fixture.0).unwrap();
+        assert!(!fixture.0.join("bizhi.db").exists());
+        assert_eq!(fs::read(fixture.0.join("deskweave.db")).unwrap(), b"custom");
+    }
+
+    #[test]
+    fn path_prefix_rewrite_matches_components_and_windows_case() {
+        let old = Path::new(r"C:\Users\Demo\bizhi");
+        let new = Path::new(r"C:\Users\Demo\DeskWeave");
+        assert_eq!(
+            replace_path_prefix(
+                Path::new(r"c:/users/DEMO/bizhi/wallpapers/test.png"),
+                old,
+                new
+            ),
+            Some(new.join(r"wallpapers/test.png"))
+        );
+        assert!(
+            replace_path_prefix(Path::new(r"C:\Users\Demo\bizhi-other\test.png"), old, new)
+                .is_none()
+        );
     }
 }

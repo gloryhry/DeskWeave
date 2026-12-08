@@ -30,6 +30,31 @@ const MEMO_MIN_H: f32 = 260.0;
 const MEMO_MAX_W: f32 = 900.0;
 const MEMO_MAX_H: f32 = 960.0;
 const RESIZE_EDGE: f32 = 6.0;
+const FESTIVAL_GAP: f32 = 8.0;
+const FESTIVAL_MIN_W: f32 = 24.0;
+
+fn memo_title_style() -> TextStyle {
+    TextStyle {
+        size: 20.0,
+        weight: FontWeight::SemiBold,
+        valign: VAlign::Center,
+        ..Default::default()
+    }
+}
+
+fn memo_festival_style() -> TextStyle {
+    TextStyle {
+        size: 13.0,
+        weight: FontWeight::Medium,
+        valign: VAlign::Center,
+        ..Default::default()
+    }
+}
+
+fn festival_suffix_rect(left: f32, title_width: f32, limit: f32) -> Option<R> {
+    let x = left + title_width + FESTIVAL_GAP;
+    (limit - x >= FESTIVAL_MIN_W).then_some(rect(x, 14.0, limit, 43.0))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum MemoAction {
@@ -194,17 +219,31 @@ impl App {
         self.draw_frosted_full(c, self.panes[i].hwnd, w, h);
         let layout = MemoLayout::new(w, h, self.memo_ui.note_expanded, self.memo_ui.add_height);
         c.push_clip(rect(0.0, 0.0, w, h));
+        let title = format!("{}月{}日", date.month(), date.day());
+        let title_limit = layout.right - 66.0;
         c.text_styled(
-            &format!("{}月{}日", date.month(), date.day()),
-            rect(layout.left, 14.0, layout.right - 66.0, 43.0),
-            TextStyle {
-                size: 20.0,
-                weight: FontWeight::SemiBold,
-                valign: VAlign::Center,
-                ..Default::default()
-            },
+            &title,
+            rect(layout.left, 14.0, title_limit, 43.0),
+            memo_title_style(),
             theme.ink,
         );
+        if self.config.show_festivals {
+            let festivals = CalendarService::festivals(date);
+            if !festivals.is_empty()
+                && let Some(bounds) = festival_suffix_rect(
+                    layout.left,
+                    c.measure_text_width(&title, memo_title_style()),
+                    title_limit,
+                )
+            {
+                c.text_styled(
+                    &festivals.join(" · "),
+                    bounds,
+                    memo_festival_style(),
+                    theme.weekend_text,
+                );
+            }
+        }
         let weekday = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
             [date.weekday().num_days_from_monday() as usize];
         let (lunar, term) = CalendarService::lunar_label(date);
@@ -599,7 +638,7 @@ impl App {
                 .filter(|edit| edit.id == todo.id);
             let content = inline.map_or(todo.content.as_str(), |edit| edit.draft.as_str());
             let measured =
-                bizhi_render::measure_wrapped_text_height(content, width, todo_text_style());
+                deskweave_render::measure_wrapped_text_height(content, width, todo_text_style());
             let height = if inline.is_some() {
                 let measured = measured.max(self.memo_ui.inline_measured);
                 todo_row_height(measured).min(layout.todos.height().max(ROW_MIN_H))
@@ -1475,7 +1514,7 @@ impl App {
         let dw_measured = if draft.is_empty() {
             0.0
         } else {
-            bizhi_render::measure_wrapped_text_height(
+            deskweave_render::measure_wrapped_text_height(
                 &draft,
                 initial.add_edit.width().max(1.0),
                 todo_text_style(),
@@ -1544,7 +1583,7 @@ impl App {
                 let dw = if inline.draft.is_empty() {
                     0.0
                 } else {
-                    bizhi_render::measure_wrapped_text_height(
+                    deskweave_render::measure_wrapped_text_height(
                         &inline.draft,
                         clipped.width().max(1.0),
                         todo_text_style(),
@@ -2099,15 +2138,39 @@ mod tests {
     }
 
     #[test]
+    fn festival_suffix_follows_title_and_stops_before_buttons() {
+        assert_eq!(
+            festival_suffix_rect(20.0, 80.0, 274.0),
+            Some(rect(108.0, 14.0, 274.0, 43.0))
+        );
+        assert_eq!(festival_suffix_rect(20.0, 230.0, 274.0), None);
+    }
+
+    #[test]
+    fn single_line_title_width_is_measured() -> Result<()> {
+        let _ole = hr(host::OleApartment::initialize())?;
+        let short = deskweave_render::measure_text_width("1月1日", memo_title_style());
+        let long = deskweave_render::measure_text_width("12月24日", memo_title_style());
+        assert!(short > 0.0);
+        assert!(long > short);
+        assert_eq!(
+            deskweave_render::measure_text_width("", memo_title_style()),
+            0.0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn wrapped_todos_and_inputs_use_measured_heights() -> Result<()> {
         let _ole = hr(host::OleApartment::initialize())?;
-        let short = bizhi_render::measure_wrapped_text_height("短待办", 100.0, todo_text_style());
-        let multiline = bizhi_render::measure_wrapped_text_height(
+        let short =
+            deskweave_render::measure_wrapped_text_height("短待办", 100.0, todo_text_style());
+        let multiline = deskweave_render::measure_wrapped_text_height(
             "第一行\n第二行\n第三行",
             100.0,
             todo_text_style(),
         );
-        let wrapped = bizhi_render::measure_wrapped_text_height(
+        let wrapped = deskweave_render::measure_wrapped_text_height(
             "中文长待办在窄窗口中应当自动换行而不是被单行截断",
             65.0,
             todo_text_style(),

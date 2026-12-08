@@ -1,4 +1,4 @@
-# 壁纸工作台技术设计
+# DeskWeave技术设计
 
 本文描述 UI 重构后的 Rust + Win32 + Direct2D 工程。目标平台为 Windows 10/11 x64；桌面宿主兼容与实机结果见 [验证报告](VALIDATION_REPORT.md)，视觉与交互约定见 [UI 规范](UI_DESIGN_SPEC.md)。
 
@@ -60,15 +60,16 @@
 
 ## 5. 配置、持久化与文件语义
 
-显示名为「壁纸工作台」，exe、默认数据目录、Run 值与互斥名保留 bizhi。`AppConfig` 使用 serde 缺省值兼容旧 TOML，新增三态主题与全局不透明度，保留已有偏好。配置使用临时文件替换与 previous 恢复副本；损坏配置保留原文件并报错。
+显示名为「DeskWeave」，可执行文件为 `DeskWeave.exe`，默认数据目录为 `%LOCALAPPDATA%\DeskWeave`，数据库为 `deskweave.db`，Run 值和主互斥名均使用 DeskWeave。真实桌面会话还持有旧版兼容互斥量，阻止旧版同时运行。默认新目录尚无数据时会迁移旧版 `%LOCALAPPDATA%\bizhi`，按 sidecar 优先顺序重命名数据库，并幂等修正本地／Bing 缓存路径；中断后可重试，新旧数据库同时存在时拒绝覆盖。`AppConfig` 使用 serde 缺省值兼容旧 TOML，新增三态主题与全局不透明度，保留已有偏好。配置使用临时文件替换与 previous 恢复副本；损坏配置保留原文件并报错。
 
-SQLite 开启 WAL、外键与有限忙等待，沿用 schema user_version=2 和旧字段迁移：
+SQLite 开启 WAL、外键与有限忙等待，使用 schema user_version=3，兼容旧版字段与数据迁移：
 
 | 数据 | 表 |
 | --- | --- |
 | 分区矩形、引用和排序 | partitions、partition_items |
 | 笔记、待办 | calendar_notes、calendar_memos |
 | 日期颜色 | calendar_colors |
+| 倒计时、批量待办规则、手工休班覆盖 | countdown_events、batch_todo_rules、schedule_overrides |
 | 公告元信息和日期安排 | holiday_sources、holidays |
 | 迁移/界面/来源状态 | app_state |
 
@@ -80,7 +81,7 @@ SQLite 开启 WAL、外键与有限忙等待，沿用 schema user_version=2 和�
 
 ### 备份与恢复
 
-导出在所选目录建立带时间戳文件夹，使用 SQLite 在线备份保存 bizhi.db，并保存 config.toml。导入 standalone 数据库保持原配置；成套备份先解析、校验配置，再替换数据库。恢复前在 profile/backups 保留当前数据与配置，数据库恢复内部先经内存暂存、迁移及完整性验证。
+导出在所选目录建立带时间戳文件夹，使用 SQLite 在线备份保存 deskweave.db，并保存 config.toml。导入 standalone 数据库保持原配置；成套备份先解析、校验配置，再替换数据库。恢复前在 profile/backups 保留当前数据与配置，数据库恢复内部先经内存暂存、迁移及完整性验证。
 
 恢复后刷新文件、分区、主题、日历、备忘与壁纸；普通运行按恢复的偏好同步自启，preview/no-autostart 不写注册表。备份不含原文件或壁纸缓存，不能保证跨电脑的路径继续有效。
 
@@ -90,7 +91,7 @@ Bing 使用 HTTPS `HPImageArchive.aspx` 请求最近七天（默认 zh-CN），�
 
 缩略图独立存放 wallpapers/bing/thumbs，优先 400×240，失败可回退 320×240，单张上限 2 MiB，保留最近 14 张；与大图清理互不干扰。开启设置读取七日缩略图，网络和解码在后台，上传及绘制在主线程。
 
-农历、节气使用 lunar_rust 离线计算，不将其内置调休表用作法定休/班来源。节假日采用 [NateScarlet/holiday-cn](https://github.com/NateScarlet/holiday-cn) 的国务院公告衍生数据，这是第三方镜像，应用保存 gov.cn 公告链接并校验年份/日期/重复项。
+农历、节气使用 lunar_rust 离线计算，常见节日由内置离线表按公历/农历/节气规则推导（不使用 lunar_rust 的节日表），不将其内置调休表用作法定休/班来源。节假日采用 [NateScarlet/holiday-cn](https://github.com/NateScarlet/holiday-cn) 的国务院公告衍生数据，这是第三方镜像，应用保存 gov.cn 公告链接并校验年份/日期/重复项。
 
 公告年份和安排日期可能不同；当前/次年分别同步，冲突日期采用较新公告年份。整份来源事务替换，失败不删除缓存；404 或空公告标未公布/未收录。优先 jsDelivr，回退同仓库 GitHub raw；ETag 按源 URL 条件请求。常规七天后检查，失败六小时后重试；没有公告不推测假期。
 
@@ -98,4 +99,13 @@ Bing 使用 HTTPS `HPImageArchive.aspx` 请求最近七天（默认 zh-CN），�
 
 构建锁定 Cargo.lock，本轮无新增外部 crate。脚本加载已有本地工具链或标准 Rust MSVC/Windows SDK，Release 产出 exe、便携 zip、源码 zip 和 SHA-256 清单。test.ps1 执行格式、全工作区测试与严格 Clippy；NativeGraphics 增加隐藏窗口的原生绘图测试，LiveSync 为可选真实网络测试。
 
-本轮 59 项单元/辅助工具测试及 1 项原生图形测试通过。Release 预览冒烟仅证明选定配置的初始化、绘制和正常退出，不替代全部 UI 操作。新版本 Win+D、Explorer 重启、混合 DPI、中文组合输入、真实 Shell 传输及长期资源/性能仍需实机验收；重构前网络、接管和性能采样在报告中单列为历史基线。
+DeskWeave 更名与迁移验证通过 153 项普通单元／辅助工具测试、严格 Clippy 及 1 项显式原生图形测试；具体测试记录见验证报告。Release 预览冒烟仅证明选定配置的初始化、绘制和正常退出，不替代全部 UI 操作。新版本 Win+D、Explorer 重启、混合 DPI、中文组合输入、真实 Shell 传输及长期资源/性能仍需实机验收；重构前网络、接管和性能采样在报告中单列为历史基线。
+
+
+## 8. 演示截图与发布流水线
+
+`--demo-*` 参数仅在预览模式解析。演示桌面来源替换初始化、后台与手动刷新中的真实桌面枚举，同时使用演示目录通知；路径别名只影响设置展示，不修改实际引用。场景参数控制月／年视图、固定备忘、倒计时及设置页，演示退出定时器复用正常关闭流程。
+
+`scripts/capture_screenshots.ps1` 生成独立虚构文件、SQLite profile 和原创壁纸，先以预览启动真实应用，再截取工作区或设置窗口；设置图裁除 DWM 外框角落，避免把背景像素带入文档。该脚本依赖 Windows 交互桌面、Python 与 Pillow，不属于常规 CI 任务。
+
+CI 在 Windows MSVC 环境运行格式、测试、Clippy 和 Release 打包。Tag 工作流获取完整历史，生成中文功能／修复说明与校验清单后创建 GitHub Release；源码归档使用显式目录清单，排除工具链、测试 profile、缓存与编译输出。

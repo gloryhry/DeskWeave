@@ -13,7 +13,7 @@ impl App {
         };
         if self.config.wallpaper.source != WallpaperSource::System && self.window(BG).is_none() {
             let mr = self.monitor.monitor_rect;
-            let hwnd = self.new_pane(BG, "壁纸工作台 壁纸", mr, false)?;
+            let hwnd = self.new_pane(BG, "DeskWeave 壁纸", mr, false)?;
             if let Some(host) = &mut self.host {
                 self.attachments.push(hr(host.attach_background(hwnd, mr))?);
             }

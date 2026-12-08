@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use bizhi_render::{
+use deskweave_render::{
     Canvas, FontWeight, Glyph, Rect, TextAlign, TextStyle, VAlign, prepare_background,
 };
 use windows::{
@@ -43,7 +43,7 @@ fn hidden_native_canvas_decodes_draws_resizes_and_recreates() -> Result<()> {
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             w!("STATIC"),
-            w!("bizhi renderer smoke"),
+            w!("DeskWeave renderer smoke"),
             WS_OVERLAPPEDWINDOW,
             0,
             0,
@@ -55,7 +55,8 @@ fn hidden_native_canvas_decodes_draws_resizes_and_recreates() -> Result<()> {
             None,
         )?
     });
-    let path = std::env::temp_dir().join(format!("bizhi-render-smoke-{}.bmp", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("deskweave-render-smoke-{}.bmp", std::process::id()));
     // 2x2 uncompressed 24-bit BMP, padded to an 8-byte row.
     let mut bmp = vec![0u8; 70];
     bmp[0..2].copy_from_slice(b"BM");
@@ -81,7 +82,7 @@ fn hidden_native_canvas_decodes_draws_resizes_and_recreates() -> Result<()> {
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
             w!("STATIC"),
-            w!("bizhi renderer shared smoke"),
+            w!("DeskWeave renderer shared smoke"),
             WS_OVERLAPPEDWINDOW,
             0,
             0,

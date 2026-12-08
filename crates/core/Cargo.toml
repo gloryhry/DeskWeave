@@ -1,5 +1,5 @@
 [package]
-name = "bizhi-core"
+name = "deskweave-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

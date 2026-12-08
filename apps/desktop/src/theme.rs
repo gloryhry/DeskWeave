@@ -1,7 +1,7 @@
 //! Semantic colors shared by the desktop panels and settings surfaces.
 
-use bizhi_core::ThemeMode;
-use bizhi_render::Color;
+use deskweave_core::ThemeMode;
+use deskweave_render::Color;
 
 pub const PALETTE: [&str; 8] = [
     "#FC4A46", "#FF890E", "#F4D620", "#4DBF68", "#029DA1", "#0A7CDF", "#A74FC7", "#B9BFCD",

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to publish (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}-${{ inputs.tag || '' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        shell: powershell
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG } else { $env:REF_NAME }
+          if ($tag -notmatch '^v[0-9A-Za-z._-]+$' -or $tag.Contains('..')) {
+            throw 'Expected an existing version tag such as v0.1.0 or v0.2.0-beta.1.'
+          }
+          $prerelease = if ($tag -like '*-*') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "ref=refs/tags/$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Check out exact release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify checked-out tag commit
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          $tagCommit = & git rev-parse --verify --quiet "refs/tags/${env:RELEASE_TAG}^{commit}"
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag does not exist or does not point to a commit.' }
+          $headCommit = & git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve checked-out HEAD.' }
+          if ($tagCommit -ne $headCommit) { throw 'Checked-out HEAD does not match the release tag.' }
+
+      - name: Set up MSVC and Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests and lints
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+
+      - name: Build release and packages
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
+
+      - name: Generate release notes
+        shell: powershell
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\generate_release_notes.ps1 -Tag $env:RELEASE_TAG -OutputPath dist\RELEASE_NOTES.md -ChecksumsPath dist\SHA256SUMS.txt -Repository $env:REPO -StrictTag
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.resolve.outputs.tag }}
+          name: DeskWeave ${{ steps.resolve.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ steps.resolve.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/DeskWeave-win-x64.zip
+            dist/DeskWeave-source.zip
+            dist/DeskWeave-win-x64/DeskWeave.exe
+            dist/SHA256SUMS.txt
