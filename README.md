@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/gloryhry/DeskWeave)](https://github.com/gloryhry/DeskWeave/releases)
 ![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)
 ![Rust · Win32 · Direct2D](https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-DEA584)
-[![MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
 
 DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸工具**。左侧用自由布局的卡片整理文件，右侧把月历、全年日历、日期备忘、待办、排班和倒计时放在随时可见的位置；背景可使用系统壁纸、本地图片或 Bing 每日图片。
 
@@ -216,4 +216,4 @@ ui/                历史视觉设计参考与架构示意图
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。发布包附带 `THIRD_PARTY_NOTICES.txt`，列出静态链接依赖的许可声明。
+本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)。发布包附带 `THIRD_PARTY_NOTICES.txt`，列出静态链接依赖的许可声明。
