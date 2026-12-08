@@ -2739,6 +2739,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         app.memo_wheel(delta)?;
                     } else if kind == COUNTDOWN {
                         app.countdown_wheel(delta)?;
+                    } else if kind == COUNTDOWN_EDITOR {
+                        app.countdown_editor_wheel(delta)?;
                     } else if kind == SETTINGS {
                         let (x, y) = xy(l);
                         let mut point = POINT {
@@ -2864,7 +2866,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         return Ok(Some(LRESULT(0)));
                     }
                     if w.0 == VK_ESCAPE.0 as usize && kind == COUNTDOWN_EDITOR {
-                        app.close_countdown_editor();
+                        app.countdown_editor_escape()?;
                         return Ok(Some(LRESULT(0)));
                     }
                 }
