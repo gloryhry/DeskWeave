@@ -1,19 +1,42 @@
-use crate::{AppPaths, HolidayDay, Store, config::atomic_write};
+use crate::{
+    AppPaths, HolidayDay, Store, VideoPreset, VideoQualityMode, config::atomic_write,
+    trusted_apple_aerial_url, video_preset_cache_path, video_thumbnail_cache_path,
+};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 const MAX_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 40 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_VIDEO_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+// Apple's official root certificates, also published in its macOS trust-store sources:
+// https://github.com/apple-oss-distributions/security_certificates/tree/main/certificates/roots
+// SHA-256: B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024
+const APPLE_ROOT_CA_G1_DER: &[u8] = include_bytes!("../assets/AppleIncRootCertificate.cer");
+// SHA-256: C2B9B042DD57830E7D117DAC55AC8AE19407D38E41D88F3215BC3A890444A050
+const APPLE_ROOT_CA_G2_DER: &[u8] = include_bytes!("../assets/AppleRootCA-G2.cer");
+// SHA-256: 63343ABFB89A6A03EBB57E9B3F5FA7BE7C4F5C756F3017B3A8C488C3653E9179
+const APPLE_ROOT_CA_G3_DER: &[u8] = include_bytes!("../assets/AppleRootCA-G3.cer");
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoCacheSummary {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub unused_count: usize,
+    pub unused_bytes: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BingImage {
@@ -104,6 +127,7 @@ impl HolidayDataset {
 /// Bounded blocking jobs. Invoke on a worker, never the native window message loop.
 pub struct SyncService {
     agent: ureq::Agent,
+    apple_agent: ureq::Agent,
 }
 
 impl SyncService {
@@ -119,7 +143,75 @@ impl SyncService {
             )
             .build()
             .new_agent();
-        Ok(Self { agent })
+        Ok(Self {
+            agent,
+            apple_agent: Self::apple_aerial_agent(false),
+        })
+    }
+
+    pub(crate) fn streaming_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            // Body timeout is the entire transfer budget, not an idle timeout.
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .timeout_recv_body(Some(Duration::from_secs(3600)))
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .build()
+            .new_agent()
+    }
+
+    fn apple_root_certs() -> ureq::tls::RootCerts {
+        ureq::tls::RootCerts::new_with_certs(&[
+            ureq::tls::Certificate::from_der(APPLE_ROOT_CA_G1_DER),
+            ureq::tls::Certificate::from_der(APPLE_ROOT_CA_G2_DER),
+            ureq::tls::Certificate::from_der(APPLE_ROOT_CA_G3_DER),
+        ])
+    }
+
+    fn apple_aerial_agent(streaming: bool) -> ureq::Agent {
+        // sylvan.apple.com uses Apple's private PKI, absent from many Windows root stores.
+        // These roots are scoped to Aerials requests; hostname/chain/date checks remain on.
+        let mut config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(Self::apple_root_certs())
+                    .build(),
+            );
+        config = if streaming {
+            config
+                .timeout_connect(Some(Duration::from_secs(20)))
+                .timeout_recv_response(Some(Duration::from_secs(30)))
+                .timeout_per_read(Some(Duration::from_secs(60)))
+                .timeout_recv_body(Some(Duration::from_secs(3600)))
+        } else {
+            config.timeout_global(Some(Duration::from_secs(30)))
+        };
+        config.build().new_agent()
+    }
+
+    fn get_apple_aerial(
+        primary: &ureq::Agent,
+        fallback: impl FnOnce() -> ureq::Agent,
+        url: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        ensure!(trusted_apple_aerial_url(url), "动态壁纸地址不受信任");
+        match primary.get(url).call() {
+            // A future public-CA chain or a Windows-trusted corporate proxy still must
+            // pass the platform's normal verification. Never retry HTTP or I/O errors.
+            Err(ureq::Error::NativeTls(_) | ureq::Error::Tls(_)) => {
+                Ok(fallback().get(url).call()?)
+            }
+            result => Ok(result?),
+        }
     }
 
     pub fn sync_current_holidays(&self, store: &mut Store, force: bool) -> Result<Vec<SyncReport>> {
@@ -441,6 +533,328 @@ impl SyncService {
         Ok(path)
     }
 
+    pub fn download_video_thumbnail(
+        &self,
+        paths: &AppPaths,
+        preset: &VideoPreset,
+    ) -> Result<PathBuf> {
+        paths.ensure()?;
+        let path = video_thumbnail_cache_path(paths, preset);
+        if path.is_file() {
+            let valid = (|| -> Result<()> {
+                let bytes = read_bounded(fs::File::open(&path)?, MAX_VIDEO_THUMBNAIL_BYTES)?;
+                validate_image_bytes(&bytes)?;
+                Ok(())
+            })();
+            if valid.is_ok() {
+                return Ok(path);
+            }
+            let _ = fs::remove_file(&path);
+        }
+        ensure!(
+            trusted_apple_aerial_url(&preset.thumbnail_url),
+            "动态壁纸预览图地址不受信任"
+        );
+        let mut response = Self::get_apple_aerial(
+            &self.apple_agent,
+            || self.agent.clone(),
+            &preset.thumbnail_url,
+        )?;
+        ensure!(
+            response.status().is_success(),
+            "预览图 HTTP {}",
+            response.status()
+        );
+        let bytes = read_bounded(response.body_mut().as_reader(), MAX_VIDEO_THUMBNAIL_BYTES)?;
+        validate_image_bytes(&bytes)?;
+        atomic_write(&path, &bytes)?;
+        Ok(path)
+    }
+
+    /// Stream an Apple Aerials .mov preset directly to disk without buffering it in RAM.
+    pub fn download_video_preset(
+        paths: &AppPaths,
+        preset: &VideoPreset,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
+        paths.ensure()?;
+        let destination = video_preset_cache_path(paths, preset);
+        if destination.is_file() && validate_video_file(&destination).is_ok() {
+            let len = fs::metadata(&destination)?.len();
+            on_progress(len, Some(len));
+            return Ok(destination);
+        }
+        ensure!(
+            trusted_apple_aerial_url(&preset.video_url),
+            "动态壁纸视频地址不受信任"
+        );
+        let agent = Self::apple_aerial_agent(true);
+        let mut response =
+            Self::get_apple_aerial(&agent, Self::streaming_agent, &preset.video_url)?;
+        ensure!(
+            response.status().is_success(),
+            "视频下载 HTTP {}",
+            response.status()
+        );
+        let total_bytes = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(total) = total_bytes {
+            ensure!(
+                total > 0 && total <= MAX_VIDEO_BYTES,
+                "视频文件大小超出限制"
+            );
+        }
+        let pending = destination.with_extension("mov.pending");
+        let stream_result = (|| -> Result<()> {
+            let mut reader = response.body_mut().as_reader();
+            let mut output = fs::File::create(&pending)?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut downloaded = 0u64;
+            let mut header = Vec::with_capacity(64);
+            on_progress(0, total_bytes);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("已取消下载");
+                }
+                let read = reader.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                if header.len() < 64 {
+                    let take = (64 - header.len()).min(read);
+                    header.extend_from_slice(&buffer[..take]);
+                }
+                downloaded = downloaded.saturating_add(read as u64);
+                ensure!(downloaded <= MAX_VIDEO_BYTES, "下载视频超过 4 GB 限制");
+                output.write_all(&buffer[..read])?;
+                on_progress(downloaded, total_bytes);
+            }
+            ensure!(downloaded >= 1024, "下载的视频文件不完整");
+            if let Some(total) = total_bytes {
+                ensure!(downloaded == total, "下载中断，文件大小与预期不符");
+            }
+            validate_video_header(&header, "mov")?;
+            output.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = stream_result {
+            let _ = fs::remove_file(&pending);
+            return Err(error);
+        }
+        replace_file_atomically(&pending, &destination)?;
+        Ok(destination)
+    }
+
+    /// Stream-copy a user-selected local video into wallpapers/videos/local without moving the source.
+    pub fn import_local_video(
+        paths: &AppPaths,
+        source: &Path,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
+        ensure!(source.is_file(), "所选视频文件不存在");
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| is_supported_video_extension(e))
+            .context("只支持 MP4、MOV、MKV、WebM、M4V 和 AVI 视频格式")?;
+        let total = fs::metadata(source)?.len();
+        ensure!(total > 0, "视频文件为空");
+        ensure!(total <= MAX_VIDEO_BYTES, "视频文件超过 4 GB 限制");
+        paths.ensure()?;
+
+        let mut input = fs::File::open(source)?;
+        let temp_name = format!(
+            "import-{}-{}.pending",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let pending = paths.video_local_dir().join(temp_name);
+        let copy_result = (|| -> Result<String> {
+            let mut output = fs::File::create(&pending)?;
+            let mut buffer = vec![0u8; 256 * 1024];
+            let mut copied = 0u64;
+            let mut hash = 0xcbf29ce484222325_u64;
+            let mut header = Vec::with_capacity(64);
+            on_progress(0, Some(total));
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("已取消导入本地视频");
+                }
+                let read = input.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                if header.len() < 64 {
+                    let take = (64 - header.len()).min(read);
+                    header.extend_from_slice(&buffer[..take]);
+                }
+                for byte in &buffer[..read] {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                copied = copied.saturating_add(read as u64);
+                ensure!(copied <= MAX_VIDEO_BYTES, "视频文件超过 4 GB 限制");
+                output.write_all(&buffer[..read])?;
+                on_progress(copied, Some(total));
+            }
+            ensure!(copied > 0, "视频文件为空");
+            validate_video_header(&header, &ext)?;
+            output.sync_all()?;
+            Ok(format!("{hash:016x}"))
+        })();
+        let hash = match copy_result {
+            Ok(hash) => hash,
+            Err(error) => {
+                let _ = fs::remove_file(&pending);
+                return Err(error);
+            }
+        };
+        let destination = paths.video_local_dir().join(format!("{hash}.{ext}"));
+        if destination.is_file() {
+            let _ = fs::remove_file(&pending);
+            return Ok(destination);
+        }
+        replace_file_atomically(&pending, &destination)?;
+        Ok(destination)
+    }
+
+    pub fn video_cache_summary(
+        paths: &AppPaths,
+        active_path: Option<&Path>,
+        quality: VideoQualityMode,
+    ) -> VideoCacheSummary {
+        let mut summary = VideoCacheSummary::default();
+        for dir in [paths.video_presets_dir(), paths.video_local_dir()] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if !is_cached_video_file(&path) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let len = meta.len();
+                summary.file_count += 1;
+                summary.total_bytes = summary.total_bytes.saturating_add(len);
+                if !same_path_opt(active_path, &path) {
+                    summary.unused_count += 1;
+                    summary.unused_bytes = summary.unused_bytes.saturating_add(len);
+                }
+            }
+        }
+        let active_optimized =
+            active_path.and_then(|path| video_optimized_cache_path(paths, path, quality));
+        if let Ok(entries) = fs::read_dir(paths.video_optimized_dir()) {
+            for entry in entries.filter_map(|entry| entry.ok()) {
+                let path = entry.path();
+                if !is_optimized_video_file(&path) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    summary.total_bytes = summary.total_bytes.saturating_add(meta.len());
+                    if !protected_optimized_path(active_path, active_optimized.as_deref(), &path) {
+                        summary.unused_count += 1;
+                        summary.unused_bytes = summary.unused_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        summary
+    }
+
+    pub fn delete_cached_video(
+        paths: &AppPaths,
+        target: &Path,
+        active_path: Option<&Path>,
+        quality: VideoQualityMode,
+    ) -> Result<u64> {
+        ensure!(
+            !same_path_opt(active_path, target),
+            "当前正在播放该动态视频，请先切换其他壁纸后再删除"
+        );
+        ensure!(
+            target.starts_with(paths.video_presets_dir())
+                || target.starts_with(paths.video_local_dir()),
+            "拒绝删除视频缓存目录之外的文件"
+        );
+        if !target.is_file() {
+            return Ok(0);
+        }
+        let optimized = all_video_optimized_cache_paths(paths, target);
+        let active_optimized =
+            active_path.and_then(|path| video_optimized_cache_path(paths, path, quality));
+        let mut len = fs::metadata(target)?.len();
+        fs::remove_file(target).context("删除视频缓存失败")?;
+        for proxy in &optimized {
+            for path in [proxy, &proxy.with_extension("mp4.pending")] {
+                if !protected_optimized_path(active_path, active_optimized.as_deref(), path) {
+                    match fs::metadata(path) {
+                        Ok(meta) => {
+                            fs::remove_file(path).context("删除节能视频缓存失败")?;
+                            len = len.saturating_add(meta.len());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        Ok(len)
+    }
+
+    pub fn prune_unused_videos(
+        paths: &AppPaths,
+        active_path: Option<&Path>,
+        quality: VideoQualityMode,
+    ) -> Result<(usize, u64)> {
+        let mut removed_count = 0usize;
+        let mut removed_bytes = 0u64;
+        let active_optimized =
+            active_path.and_then(|path| video_optimized_cache_path(paths, path, quality));
+        for dir in [
+            paths.video_presets_dir(),
+            paths.video_local_dir(),
+            paths.video_optimized_dir(),
+        ] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if !is_cached_video_file(&path)
+                    && path.extension().and_then(|e| e.to_str()) != Some("pending")
+                {
+                    continue;
+                }
+                if protected_optimized_path(active_path, active_optimized.as_deref(), &path) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && fs::remove_file(&path).is_ok()
+                {
+                    removed_count += 1;
+                    removed_bytes = removed_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        Ok((removed_count, removed_bytes))
+    }
+
     fn prune_bing_cache(&self, paths: &AppPaths, current: &Path) -> Result<()> {
         let directory = paths.wallpapers.join("bing");
         let mut files = fs::read_dir(&directory)?
@@ -570,6 +984,151 @@ fn validate_image_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn is_supported_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "mkv" | "webm" | "m4v" | "avi"
+    )
+}
+
+fn is_cached_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_supported_video_extension)
+}
+
+/// Versioned playback cache key: retain originals and invalidate stale proxy encodings.
+pub fn video_optimized_cache_path(
+    paths: &AppPaths,
+    source: &Path,
+    quality: VideoQualityMode,
+) -> Option<PathBuf> {
+    video_optimized_cache_path_with_version(paths, source, quality, b"\0v2")
+}
+
+/// Reconstruct the original v1 proxy key for a known source, before removing that source.
+///
+/// This path is for targeted cleanup only, after the player has safely switched away from
+/// the legacy proxy. It must not be used as a fallback playback cache hit.
+pub fn legacy_video_optimized_cache_path(
+    paths: &AppPaths,
+    source: &Path,
+    quality: VideoQualityMode,
+) -> Option<PathBuf> {
+    video_optimized_cache_path_with_version(paths, source, quality, b"")
+}
+
+fn video_optimized_cache_path_with_version(
+    paths: &AppPaths,
+    source: &Path,
+    quality: VideoQualityMode,
+    version: &[u8],
+) -> Option<PathBuf> {
+    let suffix = match quality {
+        VideoQualityMode::EcoQuality => "1080p10",
+        VideoQualityMode::EcoSmooth => "720p20",
+        VideoQualityMode::Balanced | VideoQualityMode::High => return None,
+    };
+    let normalized = source.to_string_lossy().replace('/', "\\").to_lowercase();
+    let size = fs::metadata(source).map(|meta| meta.len()).unwrap_or(0);
+    let mut key = normalized.into_bytes();
+    key.push(0);
+    key.extend_from_slice(&size.to_le_bytes());
+    key.extend_from_slice(version);
+    Some(
+        paths
+            .video_optimized_dir()
+            .join(format!("{}-{suffix}.mp4", stable_hash(&key))),
+    )
+}
+
+fn all_video_optimized_cache_paths(paths: &AppPaths, source: &Path) -> [PathBuf; 4] {
+    [
+        video_optimized_cache_path(paths, source, VideoQualityMode::EcoQuality)
+            .expect("eco profile has a proxy"),
+        video_optimized_cache_path(paths, source, VideoQualityMode::EcoSmooth)
+            .expect("eco profile has a proxy"),
+        legacy_video_optimized_cache_path(paths, source, VideoQualityMode::EcoQuality)
+            .expect("eco profile has a legacy proxy"),
+        legacy_video_optimized_cache_path(paths, source, VideoQualityMode::EcoSmooth)
+            .expect("eco profile has a legacy proxy"),
+    ]
+}
+
+fn is_optimized_video_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("mp4" | "pending")
+    )
+}
+
+fn protected_optimized_path(active: Option<&Path>, optimized: Option<&Path>, path: &Path) -> bool {
+    same_path_opt(active, path)
+        || same_path_opt(optimized, path)
+        || optimized.is_some_and(|optimized| {
+            same_path_opt(Some(&optimized.with_extension("mp4.pending")), path)
+        })
+}
+
+fn same_path_opt(a: Option<&Path>, b: &Path) -> bool {
+    let Some(a) = a else {
+        return false;
+    };
+    a.to_string_lossy()
+        .replace('/', "\\")
+        .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+}
+
+fn validate_video_header(header: &[u8], ext: &str) -> Result<()> {
+    ensure!(header.len() >= 12, "视频文件头不完整");
+    let valid = match ext.to_ascii_lowercase().as_str() {
+        "mp4" | "mov" | "m4v" => {
+            matches!(
+                &header[4..8],
+                b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
+            )
+        }
+        "mkv" | "webm" => header.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "avi" => header.starts_with(b"RIFF") && &header[8..12] == b"AVI ",
+        _ => false,
+    };
+    ensure!(valid, "文件内容不是有效的 {ext} 视频格式");
+    Ok(())
+}
+
+fn validate_video_file(path: &Path) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    ensure!(
+        meta.len() >= 1024 && meta.len() <= MAX_VIDEO_BYTES,
+        "视频文件大小异常"
+    );
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mov");
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 64];
+    let n = file.read(&mut header)?;
+    validate_video_header(&header[..n], ext)
+}
+
+pub(crate) fn replace_file_atomically(pending: &Path, destination: &Path) -> Result<()> {
+    let previous = destination.with_extension("previous");
+    if destination.exists() {
+        if previous.exists() {
+            let _ = fs::remove_file(&previous);
+        }
+        fs::rename(destination, &previous)?;
+    }
+    if let Err(error) = fs::rename(pending, destination) {
+        if previous.exists() {
+            let _ = fs::rename(&previous, destination);
+        }
+        return Err(error.into());
+    }
+    if previous.exists() {
+        let _ = fs::remove_file(previous);
+    }
+    Ok(())
+}
+
 fn bing_cache_path(paths: &AppPaths, image: &BingImage) -> PathBuf {
     paths.wallpapers.join("bing").join(format!(
         "{}-{}.jpg",
@@ -645,6 +1204,120 @@ fn bing_url(value: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_streaming_has_idle_timeout_and_large_file_budget() {
+        let agent = SyncService::streaming_agent();
+        assert_eq!(
+            agent.config().timeout_per_read(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            agent.config().timeouts().recv_body,
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            agent.config().timeouts().connect,
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            agent.config().timeouts().recv_response,
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn apple_roots_are_embedded_and_agents_keep_transfer_budgets() {
+        for der in [
+            APPLE_ROOT_CA_G1_DER,
+            APPLE_ROOT_CA_G2_DER,
+            APPLE_ROOT_CA_G3_DER,
+        ] {
+            assert!(der.len() > 500);
+            assert_eq!(der[0], 0x30, "X.509 certificate must be a DER sequence");
+            assert_eq!(ureq::tls::Certificate::from_der(der).der(), der);
+        }
+        let thumbnail_agent = SyncService::apple_aerial_agent(false);
+        assert_eq!(
+            thumbnail_agent.config().timeouts().global,
+            Some(Duration::from_secs(30))
+        );
+        let video_agent = SyncService::apple_aerial_agent(true);
+        assert_eq!(video_agent.config().timeouts().global, None);
+        assert_eq!(
+            video_agent.config().timeout_per_read(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            video_agent.config().timeouts().recv_body,
+            Some(Duration::from_secs(3600))
+        );
+        assert!(SyncService::new().is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires live Apple Aerials HTTPS access"]
+    fn live_apple_aerial_thumbnail_and_video_stream_succeeds() -> Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-profiles")
+            .join(format!(
+                "apple-aerials-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+        let paths = AppPaths::at(&root);
+        let preset = crate::video_catalog()
+            .iter()
+            .find(|preset| preset.name == "Tahoe Day")
+            .context("Tahoe Day preset missing")?;
+        let result = (|| -> Result<()> {
+            let thumbnail = SyncService::new()?.download_video_thumbnail(&paths, preset)?;
+            let bytes = fs::read(thumbnail)?;
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            validate_image_bytes(&bytes)?;
+            println!("Tahoe Day thumbnail: valid PNG, {} bytes", bytes.len());
+
+            let agent = SyncService::apple_aerial_agent(true);
+            let mut response = SyncService::get_apple_aerial(
+                &agent,
+                SyncService::streaming_agent,
+                &preset.video_url,
+            )?;
+            assert_eq!(response.status().as_u16(), 200);
+            let total = response
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            assert!(total.is_some_and(|size| size > 10_000_000));
+            let mut header = [0u8; 64];
+            response.body_mut().as_reader().read_exact(&mut header)?;
+            validate_video_header(&header, "mov")?;
+            println!("Tahoe Day video: HTTP 200, Content-Length={total:?}, valid MOV header");
+            drop(response);
+
+            let cancel = AtomicBool::new(false);
+            let mut streamed = 0;
+            let error =
+                SyncService::download_video_preset(&paths, preset, &cancel, |done, size| {
+                    assert_eq!(size, total);
+                    streamed = done;
+                    if done >= 256 * 1024 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                })
+                .expect_err("test should stop the large transfer by cancellation");
+            assert!(streamed >= 256 * 1024);
+            assert!(error.to_string().contains("已取消下载"), "{error:#}");
+            let destination = video_preset_cache_path(&paths, preset);
+            assert!(!destination.exists());
+            assert!(!destination.with_extension("mov.pending").exists());
+            println!("Streamed {streamed} bytes over TLS; cancellation removed pending MOV");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(root);
+        result
+    }
 
     #[test]
     fn announcement_year_is_not_forced_to_equal_day_year() {
@@ -765,6 +1438,236 @@ mod tests {
             SyncService::import_local(&paths, &source).unwrap(),
             imported
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn proxy_cache_v2_invalidates_the_exact_legacy_key_without_changing_profile_suffixes() {
+        let root = std::env::temp_dir().join(format!(
+            "deskweave-video-cache-keys-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let paths = AppPaths::at(&root);
+        paths.ensure().unwrap();
+        let source = paths.video_local_dir().join("Original.MOV");
+        let sample = b"original video bytes";
+        fs::write(&source, sample).unwrap();
+
+        // Reproduce the pre-versioning key independently of the production helper.
+        let mut old_key = source
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_lowercase()
+            .into_bytes();
+        old_key.push(0);
+        old_key.extend_from_slice(&(sample.len() as u64).to_le_bytes());
+        let old_hash = stable_hash(&old_key);
+        let mut current_key = old_key;
+        current_key.extend_from_slice(b"\0v2");
+        let current_hash = stable_hash(&current_key);
+        assert_ne!(old_hash, current_hash);
+
+        let mut expected = Vec::new();
+        for (quality, suffix) in [
+            (VideoQualityMode::EcoQuality, "1080p10"),
+            (VideoQualityMode::EcoSmooth, "720p20"),
+        ] {
+            // Access via the crate root also verifies the public reexport.
+            let legacy =
+                crate::legacy_video_optimized_cache_path(&paths, &source, quality).unwrap();
+            let current = video_optimized_cache_path(&paths, &source, quality).unwrap();
+            assert_eq!(
+                legacy,
+                paths
+                    .video_optimized_dir()
+                    .join(format!("{old_hash}-{suffix}.mp4"))
+            );
+            assert_eq!(
+                current,
+                paths
+                    .video_optimized_dir()
+                    .join(format!("{current_hash}-{suffix}.mp4"))
+            );
+            assert_ne!(legacy, current);
+            expected.extend([legacy, current]);
+        }
+        let all = all_video_optimized_cache_paths(&paths, &source);
+        assert_eq!(all.len(), 4);
+        assert!(expected.iter().all(|path| all.contains(path)));
+        for quality in [VideoQualityMode::Balanced, VideoQualityMode::High] {
+            assert!(video_optimized_cache_path(&paths, &source, quality).is_none());
+            assert!(legacy_video_optimized_cache_path(&paths, &source, quality).is_none());
+        }
+        assert_eq!(fs::read(&source).unwrap(), sample);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_video_import_and_cache_management_protect_active_file() {
+        let root = std::env::temp_dir().join(format!(
+            "deskweave-video-cache-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("clip.mp4");
+        let mut sample = vec![0u8; 2048];
+        sample[0..4].copy_from_slice(&[0, 0, 0, 24]);
+        sample[4..8].copy_from_slice(b"ftyp");
+        sample[8..12].copy_from_slice(b"isom");
+        fs::write(&source, &sample).unwrap();
+
+        let paths = AppPaths::at(root.join("app"));
+        let cancel = AtomicBool::new(false);
+        let mut last_progress = 0u64;
+        let imported = SyncService::import_local_video(&paths, &source, &cancel, |done, total| {
+            last_progress = done;
+            assert_eq!(total, Some(sample.len() as u64));
+        })
+        .unwrap();
+        assert_eq!(last_progress, sample.len() as u64);
+        assert!(source.exists());
+        assert!(imported.exists());
+        assert_eq!(fs::read(&imported).unwrap(), sample);
+
+        // Deduplicated re-import returns the same cached path.
+        assert_eq!(
+            SyncService::import_local_video(&paths, &source, &cancel, |_, _| {}).unwrap(),
+            imported
+        );
+
+        // Add an extra preset video file to test summary & prune.
+        let extra = paths.video_presets_dir().join("extra.mov");
+        fs::write(&extra, &sample).unwrap();
+        let quality = VideoQualityMode::EcoQuality;
+        let active_proxy = video_optimized_cache_path(&paths, &imported, quality).unwrap();
+        let active_other =
+            video_optimized_cache_path(&paths, &imported, VideoQualityMode::EcoSmooth).unwrap();
+        let active_legacy = [VideoQualityMode::EcoQuality, VideoQualityMode::EcoSmooth]
+            .map(|mode| legacy_video_optimized_cache_path(&paths, &imported, mode).unwrap());
+        let extra_proxies = all_video_optimized_cache_paths(&paths, &extra);
+        assert_eq!(
+            active_proxy.parent(),
+            Some(paths.video_optimized_dir().as_path())
+        );
+        assert!(active_proxy.to_string_lossy().ends_with("-1080p10.mp4"));
+        assert!(active_other.to_string_lossy().ends_with("-720p20.mp4"));
+        assert_ne!(active_proxy, active_other);
+        assert_ne!(active_proxy, extra_proxies[0]);
+        assert_eq!(
+            Some(active_proxy.clone()),
+            video_optimized_cache_path(&paths, &imported, quality)
+        );
+        assert!(
+            video_optimized_cache_path(&paths, &imported, VideoQualityMode::Balanced).is_none()
+        );
+        assert!(video_optimized_cache_path(&paths, &imported, VideoQualityMode::High).is_none());
+        fs::write(&active_proxy, b"active proxy").unwrap();
+        let active_pending = active_proxy.with_extension("mp4.pending");
+        fs::write(&active_pending, b"pending").unwrap();
+        fs::write(&active_other, b"other profile").unwrap();
+        for proxy in &active_legacy {
+            fs::write(proxy, b"legacy proxy").unwrap();
+            fs::write(proxy.with_extension("mp4.pending"), b"pending").unwrap();
+        }
+        for proxy in &extra_proxies {
+            fs::write(proxy, b"extra proxy").unwrap();
+            fs::write(proxy.with_extension("mp4.pending"), b"pending").unwrap();
+        }
+        let legacy_bytes = active_legacy.len() * (b"legacy proxy".len() + b"pending".len());
+        let extra_proxy_bytes = extra_proxies.len() * (b"extra proxy".len() + b"pending".len());
+        let summary = SyncService::video_cache_summary(&paths, Some(&imported), quality);
+        assert_eq!(summary.file_count, 2);
+        // Both legacy profiles and their pending files are unused, even for the active source.
+        assert_eq!(
+            summary.unused_count,
+            2 + active_legacy.len() * 2 + extra_proxies.len() * 2
+        );
+        assert_eq!(
+            summary.total_bytes,
+            (sample.len() * 2 + 12 + 7 + 13 + legacy_bytes + extra_proxy_bytes) as u64
+        );
+        assert_eq!(
+            summary.unused_bytes,
+            (sample.len() + 13 + legacy_bytes + extra_proxy_bytes) as u64
+        );
+
+        // Protect the selected source and current profile, not its unused other profile.
+        assert!(
+            SyncService::delete_cached_video(&paths, &imported, Some(&imported), quality).is_err()
+        );
+        let (removed, bytes) =
+            SyncService::prune_unused_videos(&paths, Some(&imported), quality).unwrap();
+        assert_eq!(
+            removed,
+            2 + active_legacy.len() * 2 + extra_proxies.len() * 2
+        );
+        assert_eq!(
+            bytes,
+            (sample.len() + 13 + legacy_bytes + extra_proxy_bytes) as u64
+        );
+        assert!(source.exists());
+        assert!(imported.exists());
+        assert!(active_proxy.exists());
+        assert!(active_pending.exists());
+        for proxy in &active_legacy {
+            assert!(!proxy.exists());
+            assert!(!proxy.with_extension("mp4.pending").exists());
+        }
+        assert!(!active_other.exists());
+        assert!(!extra.exists());
+        for proxy in &extra_proxies {
+            assert!(!proxy.exists());
+            assert!(!proxy.with_extension("mp4.pending").exists());
+        }
+
+        // Direct deletion removes both generations of both profiles and their pending files.
+        fs::write(&extra, &sample).unwrap();
+        for proxy in &extra_proxies {
+            fs::write(proxy, b"extra proxy").unwrap();
+            fs::write(proxy.with_extension("mp4.pending"), b"pending").unwrap();
+        }
+        assert_eq!(
+            SyncService::delete_cached_video(&paths, &extra, Some(&imported), quality).unwrap(),
+            (sample.len() + extra_proxy_bytes) as u64
+        );
+        assert!(!extra.exists());
+        assert!(source.exists());
+        assert!(imported.exists());
+        assert!(active_proxy.exists());
+        assert!(active_pending.exists());
+        for proxy in &extra_proxies {
+            assert!(!proxy.exists());
+            assert!(!proxy.with_extension("mp4.pending").exists());
+        }
+        fs::write(&extra, b"changed source size").unwrap();
+        assert_ne!(
+            Some(extra_proxies[0].clone()),
+            video_optimized_cache_path(&paths, &extra, quality)
+        );
+
+        // After switching modes, prune protects the new proxy and can remove the old one.
+        fs::write(&active_other, b"other profile").unwrap();
+        let other_pending = active_other.with_extension("mp4.pending");
+        fs::write(&other_pending, b"pending").unwrap();
+        SyncService::prune_unused_videos(&paths, Some(&imported), VideoQualityMode::EcoSmooth)
+            .unwrap();
+        assert!(imported.exists());
+        assert!(active_other.exists());
+        assert!(other_pending.exists());
+        assert!(!active_proxy.exists());
+        assert!(!active_pending.exists());
+
+        // Reject invalid magic header.
+        let fake = root.join("fake.mp4");
+        fs::write(&fake, b"<html>not a video file at all</html>").unwrap();
+        assert!(SyncService::import_local_video(&paths, &fake, &cancel, |_, _| {}).is_err());
+
+        // Cancellation cleans up pending temp files.
+        let canceled = AtomicBool::new(true);
+        assert!(SyncService::import_local_video(&paths, &source, &canceled, |_, _| {}).is_err());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

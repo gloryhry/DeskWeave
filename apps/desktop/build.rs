@@ -1,4 +1,17 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(embedded_ffmpeg)");
+    println!("cargo:rerun-if-env-changed=DESKWEAVE_NO_EMBED_FFMPEG");
+    let runtime_pack = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("../../.tools/ffmpeg/ffmpeg-runtime.pack.gz");
+    println!("cargo:rerun-if-changed={}", runtime_pack.display());
+    if std::env::var("DESKWEAVE_NO_EMBED_FFMPEG").as_deref() != Ok("1") && runtime_pack.is_file() {
+        let runtime_pack = runtime_pack.canonicalize().expect("FFmpeg pack path");
+        println!("cargo:rustc-cfg=embedded_ffmpeg");
+        println!(
+            "cargo:rustc-env=DESKWEAVE_EMBEDDED_FFMPEG={}",
+            runtime_pack.display()
+        );
+    }
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=assets/deskweave.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

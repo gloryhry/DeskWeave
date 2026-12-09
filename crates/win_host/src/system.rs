@@ -58,6 +58,27 @@ unsafe extern "system" {
     fn MonitorFromPoint(point: POINT, flags: u32) -> HMONITOR;
     fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MONITORINFO) -> i32;
     fn GetDpiForSystem() -> u32;
+    fn EnumWindows(callback: unsafe extern "system" fn(HWND, isize) -> i32, param: isize) -> i32;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn IsIconic(hwnd: HWND) -> i32;
+    fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+    fn GetClassNameW(hwnd: HWND, buffer: *mut u16, max_count: i32) -> i32;
+}
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        attribute: u32,
+        value: *mut std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+}
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: HWND) -> i32;
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -322,9 +343,126 @@ pub(crate) fn hwnd_valid(hwnd: HWND) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() }
 }
 
+pub const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+pub const WTS_SESSION_LOCK_EVENT: usize = 7;
+pub const WTS_SESSION_UNLOCK_EVENT: usize = 8;
+
+pub fn register_session_notification(hwnd: HWND) -> bool {
+    // NOTIFY_FOR_THIS_SESSION = 0.
+    unsafe { WTSRegisterSessionNotification(hwnd, 0) != 0 }
+}
+
+pub fn unregister_session_notification(hwnd: HWND) {
+    unsafe {
+        let _ = WTSUnRegisterSessionNotification(hwnd);
+    }
+}
+
+fn covers_desktop(target: Rect, window: RECT) -> bool {
+    let area = i64::from(target.width().max(0)) * i64::from(target.height().max(0));
+    let width = (window.right.min(target.right) - window.left.max(target.left)).max(0);
+    let height = (window.bottom.min(target.bottom) - window.top.max(target.top)).max(0);
+    area > 0 && i64::from(width) * i64::from(height) * 100 >= area * 95
+}
+
+/// Inspect visible windows without changing focus, Z-order or Shell state.
+/// `target` should be the main monitor's work area so maximized apps count.
+pub fn is_primary_desktop_occluded(target: Rect) -> bool {
+    struct Probe {
+        target: Rect,
+        own_pid: u32,
+        occluded: bool,
+    }
+    unsafe extern "system" fn inspect(hwnd: HWND, param: isize) -> i32 {
+        unsafe {
+            let probe = &mut *(param as *mut Probe);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == probe.own_pid || GetWindowLongPtrW(hwnd, -20) & 0x80 != 0 {
+                return 1;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(hwnd, 14, (&mut cloaked as *mut u32).cast(), 4) == 0
+                && cloaked != 0
+            {
+                return 1;
+            }
+            let mut class = [0u16; 128];
+            let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if len > 0
+                && matches!(
+                    String::from_utf16_lossy(&class[..len as usize]).as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                )
+            {
+                return 1;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) != 0 && covers_desktop(probe.target, rect) {
+                probe.occluded = true;
+                return 0;
+            }
+            1
+        }
+    }
+    let mut probe = Probe {
+        target,
+        own_pid: std::process::id(),
+        occluded: false,
+    };
+    unsafe {
+        EnumWindows(inspect, (&mut probe as *mut Probe) as isize);
+    }
+    probe.occluded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn occlusion_requires_coverage_of_the_target_monitor() {
+        let target = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert!(covers_desktop(
+            target,
+            RECT {
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1048
+            }
+        ));
+        assert!(!covers_desktop(
+            target,
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080
+            }
+        ));
+        assert!(!covers_desktop(
+            target,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 960,
+                bottom: 1040
+            }
+        ));
+        assert!(!covers_desktop(Rect::default(), RECT::default()));
+    }
     #[test]
     fn login_command_quotes_space_and_chinese_paths_and_starts_silently() {
         for executable in [

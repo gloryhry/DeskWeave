@@ -70,6 +70,10 @@ pub enum Glyph {
     Grid4,
     Image,
     ImagePlus,
+    Video,
+    Play,
+    Pause,
+    Download,
     Calendar,
     Settings,
     Pencil,
@@ -196,3 +200,6 @@ mod tests {
         assert_eq!(a.inset(100.0), Rect::new(15.0, 15.0, 15.0, 15.0));
     }
 }
+
+#[cfg(windows)]
+pub mod video;

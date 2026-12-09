@@ -21,6 +21,12 @@ const BATCH_START_EDIT: u32 = 6031;
 const BATCH_END_EDIT: u32 = 6032;
 const EDIT_COMMIT: u32 = 0x10000;
 const EDIT_CANCEL: u32 = 0x10001;
+const VIDEO_QUALITY_MODES: [VideoQualityMode; 4] = [
+    VideoQualityMode::EcoQuality,
+    VideoQualityMode::EcoSmooth,
+    VideoQualityMode::Balanced,
+    VideoQualityMode::High,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum SettingsSlider {
@@ -41,6 +47,21 @@ pub(super) enum SettingsAction {
     BingPrevious,
     BingNext,
     LocalWallpaper,
+    WallpaperTab(bool),
+    VideoFilter(u32),
+    VideoPreset(String),
+    VideoDelete(String),
+    VideoLocal,
+    VideoLocalSelect(PathBuf),
+    VideoLocalDelete(PathBuf),
+    VideoPause,
+    VideoAutoPause,
+    VideoQuality(VideoQualityMode),
+    VideoCancel,
+    VideoRuntime,
+    VideoClear,
+    VideoClearConfirm,
+    VideoGridPage(bool),
     SystemWallpaper,
     ScaleDropdown,
     Scale(u32),
@@ -105,6 +126,13 @@ pub(super) struct SettingsUi {
     active_slider: Option<SettingsSlider>,
     slider_dirty: bool,
     scale_open: bool,
+    scale_dropdown_rect: R,
+    wallpaper_video: Option<bool>,
+    video_filter: u32,
+    video_scroll: f32,
+    video_grid: R,
+    video_grid_max_scroll: f32,
+    video_clear_confirm: bool,
     bing_scroll: f32,
     bing_strip: R,
     rename: Option<i64>,
@@ -299,6 +327,10 @@ impl App {
             }
             return Ok(());
         }
+        self.settings_ui.wallpaper_video =
+            Some(self.config.wallpaper.source == WallpaperSource::Video);
+        self.refresh_video_cache();
+        self.reset_video_thumbnails();
         self.settings_page = self.settings_page.min(3);
         let work = self.monitor.work_rect;
         let dpi = self.dpi.max(1.0);
@@ -894,14 +926,38 @@ impl App {
         {
             return Ok(());
         }
-        if self.settings_page == 0 && contains(self.settings_ui.bing_strip, x, y) {
-            self.settings_ui.bing_scroll = (self.settings_ui.bing_scroll - delta / 120.0 * 88.0)
-                .clamp(0.0, self.bing_strip_max_scroll());
+        if !contains(self.settings_ui.viewport, x, y) {
+            return Ok(());
+        }
+        if self.settings_page == 0
+            && self.settings_ui.wallpaper_video == Some(true)
+            && contains(self.settings_ui.video_grid, x, y)
+            && let Some(next) = nested_wheel_scroll(
+                self.settings_ui.video_scroll,
+                self.settings_ui.video_grid_max_scroll,
+                delta,
+                96.0,
+            )
+        {
+            self.settings_ui.video_scroll = next;
+            self.settings_ui.scale_open = false;
             self.invalidate_settings();
             return self.present_settings();
         }
-        if !contains(self.settings_ui.viewport, x, y) {
-            return Ok(());
+        if self.settings_page == 0
+            && self.settings_ui.wallpaper_video != Some(true)
+            && contains(self.settings_ui.bing_strip, x, y)
+            && let Some(next) = nested_wheel_scroll(
+                self.settings_ui.bing_scroll,
+                self.bing_strip_max_scroll(),
+                delta,
+                88.0,
+            )
+        {
+            self.settings_ui.bing_scroll = next;
+            self.settings_ui.scale_open = false;
+            self.invalidate_settings();
+            return self.present_settings();
         }
         let page = self.settings_page.min(3) as usize;
         self.settings_ui.scroll[page] = (self.settings_ui.scroll[page] - delta / 120.0 * 48.0)
@@ -1150,6 +1206,14 @@ impl App {
                     SettingsAction::Theme(current) => Some(SettingsAction::Theme(
                         (*current as i32 + increment).rem_euclid(3) as u32,
                     )),
+                    SettingsAction::VideoQuality(current) => {
+                        let modes = VIDEO_QUALITY_MODES;
+                        let position = modes.iter().position(|mode| mode == current).unwrap_or(0);
+                        Some(SettingsAction::VideoQuality(
+                            modes[(position as i32 + increment).rem_euclid(modes.len() as i32)
+                                as usize],
+                        ))
+                    }
                     SettingsAction::NewPartitionKind(current) => {
                         Some(SettingsAction::NewPartitionKind(
                             (*current as i32 + increment).rem_euclid(2) as u32,
@@ -1279,7 +1343,7 @@ impl App {
 
     fn settings_content_height(&self) -> Result<f32> {
         Ok(match self.settings_page.min(3) {
-            0 => 570.0,
+            0 => self.wallpaper_settings_content_height(),
             1 => {
                 64.0 + self.store.partitions()?.len() as f32 * 90.0
                     + if self.settings_ui.delete_confirm.is_some() {
@@ -1310,6 +1374,11 @@ impl App {
     }
 }
 
+fn nested_wheel_scroll(current: f32, maximum: f32, delta: f32, step: f32) -> Option<f32> {
+    let next = (current - delta / 120.0 * step).clamp(0.0, maximum.max(0.0));
+    ((next - current).abs() > 0.5).then_some(next)
+}
+
 fn is_settings_edit(id: u32) -> bool {
     (LABEL_EDIT..LABEL_EDIT + 8).contains(&id)
         || id == RENAME_EDIT
@@ -1322,4 +1391,36 @@ fn modal_rect(width: f32, height: f32) -> R {
     let left = (width - width_modal) / 2.0;
     let top = ((height - 410.0) / 2.0).max(20.0);
     rect(left, top, left + width_modal, top + 410.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nested_wheel_scroll;
+
+    #[test]
+    fn nested_wheel_yields_at_both_boundaries_and_for_empty_content() {
+        for step in [88.0, 96.0] {
+            assert_eq!(nested_wheel_scroll(0.0, 300.0, 120.0, step), None);
+            assert_eq!(nested_wheel_scroll(300.0, 300.0, -120.0, step), None);
+            for delta in [-120.0, 0.0, 120.0] {
+                assert_eq!(nested_wheel_scroll(0.0, 0.0, delta, step), None);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_wheel_consumes_only_a_visible_change() {
+        for step in [88.0, 96.0] {
+            assert_eq!(nested_wheel_scroll(0.0, 300.0, -120.0, step), Some(step));
+            assert_eq!(
+                nested_wheel_scroll(300.0, 300.0, 120.0, step),
+                Some(300.0 - step)
+            );
+            assert_eq!(nested_wheel_scroll(299.0, 300.0, -120.0, step), Some(300.0));
+            assert_eq!(nested_wheel_scroll(1.0, 300.0, 120.0, step), Some(0.0));
+            assert_eq!(nested_wheel_scroll(299.5, 300.0, -120.0, step), None);
+            assert_eq!(nested_wheel_scroll(0.5, 300.0, 120.0, step), None);
+            assert_eq!(nested_wheel_scroll(150.0, 300.0, 0.0, step), None);
+        }
+    }
 }

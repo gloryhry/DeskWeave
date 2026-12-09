@@ -42,6 +42,12 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
 
+      - name: Cache FFmpeg LGPL runtime
+        uses: actions/cache@v4
+        with:
+          path: .tools/ffmpeg
+          key: windows-x64-ffmpeg-8.1-lgpl-${{ hashFiles('scripts/fetch_ffmpeg.ps1') }}
+
       - name: Build release and packages
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1

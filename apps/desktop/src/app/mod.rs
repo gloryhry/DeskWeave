@@ -41,11 +41,14 @@ const WORK: u32 = WM_APP + 11;
 const SHELL_CHANGED: u32 = WM_APP + 14;
 const EXPORT_DRAG: u32 = WM_APP + 15;
 const CLOSE_MEMO: u32 = WM_APP + 16;
+const VIDEO_FRAME: u32 = WM_APP + 17;
 const CLOCK_TIMER: usize = 1;
 const REFRESH_TIMER: usize = 3;
 const HOST_TIMER: usize = 4;
 const UI_TIMER: usize = 5;
 const DESKTOP_CLEANUP_TIMER: usize = 6;
+const VIDEO_OCCLUSION_TIMER: usize = 7;
+const VIDEO_DIAGNOSTIC_TIMER: usize = 8;
 const BG: isize = 1;
 const CAL: isize = 2;
 const DIV: isize = 3;
@@ -104,6 +107,20 @@ enum WorkResult {
     Failed(String),
     DecodeFailed(u64, WallpaperSource, String),
     HistoryWallpaper(u64, NaiveDate, PathBuf),
+    VideoProgress(u64, u64, Option<u64>),
+    VideoTaskFinished(u64, std::result::Result<backdrop::VideoTaskOutput, String>),
+    VideoProxyReady {
+        generation: u64,
+        source: PathBuf,
+        proxy: PathBuf,
+    },
+    VideoThumbnail {
+        epoch: u64,
+        id: String,
+        image: Option<PreparedImage>,
+        prefetched: bool,
+        error: Option<String>,
+    },
 }
 #[derive(Clone)]
 struct SplitBaseline {
@@ -233,6 +250,7 @@ struct App {
     settings_page: u32,
     bing: Vec<BingImage>,
     wallpaper: Option<PathBuf>,
+    video: backdrop::VideoState,
     sender: mpsc::Sender<WorkResult>,
     receiver: mpsc::Receiver<WorkResult>,
     status: String,
@@ -498,6 +516,7 @@ pub fn run() -> Result<()> {
             settings_page: 0,
             bing: vec![],
             wallpaper: None,
+            video: backdrop::VideoState::default(),
             sender,
             receiver,
             status: "正在初始化桌面…".into(),
@@ -543,6 +562,10 @@ pub fn run() -> Result<()> {
             Some(instance.into()),
             Some(std::ptr::null()),
         )?;
+        app.video.session_registered = host::register_session_notification(app.controller);
+        app.video.runtime_available = find_existing_ffmpeg_runtime(&app.paths).is_some()
+            || backdrop::embedded_ffmpeg_pack().is_some();
+        app.refresh_video_cache();
         let icon = app_icon();
         match hr(host::TrayIcon::new(
             app.controller,
@@ -568,6 +591,7 @@ pub fn run() -> Result<()> {
             WallpaperSource::System => None,
             WallpaperSource::Local => app.config.wallpaper.local_image.clone(),
             WallpaperSource::Bing => app.store.get_state("bing_current_path")?.map(PathBuf::from),
+            WallpaperSource::Video => app.config.wallpaper.video_path.clone(),
         }
         .filter(|p| p.exists());
         if let Ok(bytes) = std::fs::read(
@@ -763,6 +787,9 @@ impl App {
         }
         if let Some(hwnd) = self.window(COUNTDOWN_EDITOR) {
             set_window_dark_titlebar(hwnd, theme.is_dark);
+        }
+        if self.config.wallpaper.source == WallpaperSource::Video && self.video.first_frame {
+            self.video.backdrop_dirty = true;
         }
         self.invalidate();
     }
@@ -1236,6 +1263,12 @@ impl App {
             return;
         }
         self.quit = true;
+        self.stop_video_playback();
+        self.cancel_video_task();
+        if self.video.session_registered {
+            host::unregister_session_notification(self.controller);
+            self.video.session_registered = false;
+        }
         let _ = self.flush_memo();
         self.close_countdown_editor();
         self.takeover = None;
@@ -1312,7 +1345,11 @@ impl App {
             } else {
                 create()?
             };
-            let canvas = match Canvas::new(hwnd) {
+            let canvas = match if kind == BG {
+                Canvas::new_opaque(hwnd)
+            } else {
+                Canvas::new(hwnd)
+            } {
                 Ok(mut c) => {
                     c.set_dpi(if normal {
                         windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32
@@ -1326,6 +1363,9 @@ impl App {
                     return Err(e.into());
                 }
             };
+            if kind == SETTINGS {
+                self.reset_video_thumbnails();
+            }
             self.panes.push(Pane {
                 hwnd,
                 kind,
@@ -1352,6 +1392,8 @@ impl App {
         result
     }
     fn rebuild_panes_inner(&mut self) -> Result<()> {
+        self.stop_video_playback();
+        self.cancel_video_task();
         self.cancel_partition_drag();
         if self.split_dragging || self.split_baseline.is_some() {
             let _ = self.persist_layout();
@@ -1904,67 +1946,100 @@ impl App {
         let w = (r.right - r.left) as f32 / scale;
         let h = (r.bottom - r.top) as f32 / scale;
         self.panes[i].hits.clear();
-        c.begin();
-        c.clear([0., 0., 0., 0.]);
-        let drawn = (|| -> Result<()> {
-            if kind == BG {
-                if (self.config.wallpaper.source != WallpaperSource::System
-                    && self.wallpaper.is_some())
-                    || (self.preview && self.preview_background)
-                {
-                    let mode = format!("{:?}", self.config.wallpaper.scale_mode).to_lowercase();
-                    c.background(
-                        rect(0., 0., w, h),
-                        &mode,
-                        self.config.wallpaper.dim,
-                        self.config.wallpaper.blur,
-                    );
-                } else if self.preview {
-                    c.clear([0.055, 0.09, 0.15, 1.]);
-                    for n in 0..8 {
-                        let y = h * 0.50 + n as f32 * 25.;
-                        c.round_rect(
-                            rect(-100. + n as f32 * 60., y, w + 100., h + 200.),
-                            120.,
-                            [
-                                0.05 + n as f32 * 0.009,
-                                0.13 + n as f32 * 0.009,
-                                0.20 + n as f32 * 0.01,
-                                0.45,
-                            ],
-                        );
-                    }
-                }
-            } else if kind == CAL {
-                self.draw_calendar(&mut c, i, w, h)?;
-            } else if kind == DIV {
-                let theme = self.theme();
-                c.round_rect(
-                    rect(w / 2. - 2., h / 2. - 28., w / 2. + 2., h / 2. + 28.),
-                    2.,
-                    if self.split_dragging || self.panes[i].mouse.0 >= 0. {
-                        theme.splitter_pill_active
-                    } else {
-                        theme.splitter_pill
-                    },
-                );
-            } else if kind >= PART {
-                self.draw_partition(&mut c, i, kind as i64 - PART as i64, w, h)?;
-            } else if kind == SETTINGS {
-                self.draw_settings(&mut c, i, w, h)?;
-            } else if kind == COUNTDOWN {
-                self.draw_countdown(&mut c, i, w, h)?;
-            } else if kind == COUNTDOWN_EDITOR {
-                self.draw_countdown_editor(&mut c, i, w, h)?;
-            } else if kind == MEMO {
-                self.draw_memo(&mut c, i, w, h)?;
-            }
+        let live_sync = if kind == BG
+            && self.config.wallpaper.source == WallpaperSource::Video
+            && self.video.first_frame
+            && self.video.backdrop_dirty
+        {
+            self.sync_live_video_backdrop_on_bg(&mut c)
+        } else {
             Ok(())
-        })();
-        let result = drawn.and(c.end().map_err(anyhow::Error::from));
+        };
+        let result = match live_sync {
+            Ok(()) => {
+                c.begin();
+                let wallpaper_covers_canvas = kind == BG
+                    && self.config.wallpaper.scale_mode == ScaleMode::Fill
+                    && ((self.config.wallpaper.source != WallpaperSource::System
+                        && self.wallpaper.is_some())
+                        || (self.preview && self.preview_background));
+                if !wallpaper_covers_canvas {
+                    c.clear(if kind == BG {
+                        [0., 0., 0., 1.]
+                    } else {
+                        [0., 0., 0., 0.]
+                    });
+                }
+                let drawn = (|| -> Result<()> {
+                    if kind == BG {
+                        if (self.config.wallpaper.source != WallpaperSource::System
+                            && self.wallpaper.is_some())
+                            || (self.preview && self.preview_background)
+                        {
+                            let mode =
+                                format!("{:?}", self.config.wallpaper.scale_mode).to_lowercase();
+                            c.background(
+                                rect(0., 0., w, h),
+                                &mode,
+                                self.config.wallpaper.dim,
+                                self.config.wallpaper.blur,
+                            );
+                        } else if self.preview {
+                            c.clear([0.055, 0.09, 0.15, 1.]);
+                            for n in 0..8 {
+                                let y = h * 0.50 + n as f32 * 25.;
+                                c.round_rect(
+                                    rect(-100. + n as f32 * 60., y, w + 100., h + 200.),
+                                    120.,
+                                    [
+                                        0.05 + n as f32 * 0.009,
+                                        0.13 + n as f32 * 0.009,
+                                        0.20 + n as f32 * 0.01,
+                                        0.45,
+                                    ],
+                                );
+                            }
+                        }
+                    } else if kind == CAL {
+                        self.draw_calendar(&mut c, i, w, h)?;
+                    } else if kind == DIV {
+                        let theme = self.theme();
+                        c.round_rect(
+                            rect(w / 2. - 2., h / 2. - 28., w / 2. + 2., h / 2. + 28.),
+                            2.,
+                            if self.split_dragging || self.panes[i].mouse.0 >= 0. {
+                                theme.splitter_pill_active
+                            } else {
+                                theme.splitter_pill
+                            },
+                        );
+                    } else if kind >= PART {
+                        self.draw_partition(&mut c, i, kind as i64 - PART as i64, w, h)?;
+                    } else if kind == SETTINGS {
+                        self.draw_settings(&mut c, i, w, h)?;
+                    } else if kind == COUNTDOWN {
+                        self.draw_countdown(&mut c, i, w, h)?;
+                    } else if kind == COUNTDOWN_EDITOR {
+                        self.draw_countdown_editor(&mut c, i, w, h)?;
+                    } else if kind == MEMO {
+                        self.draw_memo(&mut c, i, w, h)?;
+                    }
+                    Ok(())
+                })();
+                let ended = c.end().map_err(anyhow::Error::from);
+                if kind == BG && drawn.is_ok() && ended.is_ok() {
+                    self.video_background_submitted();
+                }
+                drawn.and(ended)
+            }
+            Err(error) => Err(error),
+        };
         if result.is_err() {
             if !self.panes[i].render_recovery_attempted {
                 self.panes[i].render_recovery_attempted = true;
+                self.stop_video_playback();
+                self.cancel_video_task();
+                self.reset_video_thumbnails();
                 if c.recover().is_ok() {
                     // All panes must rejoin the recovered shared device. Replacing their
                     // surfaces preserves the native EDIT HWNDs and their current drafts.
@@ -1975,7 +2050,11 @@ impl App {
                         }
                         self.panes[other].canvas = None;
                         let handle = self.panes[other].hwnd;
-                        let mut recovered = Canvas::new(handle)?;
+                        let mut recovered = if self.panes[other].kind == BG {
+                            Canvas::new_opaque(handle)?
+                        } else {
+                            Canvas::new(handle)?
+                        };
                         recovered.set_dpi(if self.panes[other].kind == SETTINGS {
                             windows_dpi(handle) * 96.
                         } else {
@@ -2209,20 +2288,26 @@ impl App {
             } else {
                 "开启开机自启"
             };
-            if let Some(id) = hr(host::show_menu(
-                self.controller,
-                p.x,
-                p.y,
-                &[
-                    (1, "打开设置"),
-                    (2, "添加新分区"),
-                    (3, "更新 Bing 壁纸"),
-                    (4, lock),
-                    (5, auto),
-                    (6, "刷新桌面文件"),
-                    (7, "恢复系统图标并退出"),
-                ],
-            ))? {
+            let mut menu = vec![
+                (1, "打开设置"),
+                (2, "添加新分区"),
+                (3, "更新 Bing 壁纸"),
+                (4, lock),
+                (5, auto),
+                (6, "刷新桌面文件"),
+            ];
+            if self.config.wallpaper.source == WallpaperSource::Video {
+                menu.push((
+                    8,
+                    if self.config.wallpaper.video_paused {
+                        "继续动态壁纸"
+                    } else {
+                        "暂停动态壁纸"
+                    },
+                ));
+            }
+            menu.push((7, "恢复系统图标并退出"));
+            if let Some(id) = hr(host::show_menu(self.controller, p.x, p.y, &menu))? {
                 match id {
                     1 => self.open_settings()?,
                     2 => {
@@ -2230,8 +2315,13 @@ impl App {
                         self.open_settings()?;
                     }
                     3 => {
+                        self.stop_video_playback();
+                        self.cancel_video_task();
+                        self.wallpaper_generation = self.wallpaper_generation.wrapping_add(1);
+                        self.wallpaper_request = self.wallpaper_request.wrapping_add(1);
                         self.config.wallpaper.source = WallpaperSource::Bing;
                         self.config.save(&self.paths)?;
+                        self.refresh_backdrop()?;
                         self.start_sync(true);
                     }
                     4 => {
@@ -2260,6 +2350,7 @@ impl App {
                     7 => {
                         PostQuitMessage(0);
                     }
+                    8 => self.toggle_video_paused()?,
                     _ => {}
                 }
             }
@@ -2354,7 +2445,15 @@ impl App {
         });
     }
     fn receive(&mut self) -> Result<()> {
+        let mut desktop_changed = false;
         while let Ok(msg) = self.receiver.try_recv() {
+            let video_only = matches!(
+                &msg,
+                WorkResult::VideoProgress(..)
+                    | WorkResult::VideoTaskFinished(..)
+                    | WorkResult::VideoThumbnail { .. }
+                    | WorkResult::VideoProxyReady { .. }
+            );
             match msg {
                 WorkResult::DirectoryRefresh(items, folders, stale_refs, resolved_refs) => {
                     self.refresh_inflight = false;
@@ -2450,6 +2549,36 @@ impl App {
                         }
                     }
                 }
+                WorkResult::VideoProgress(request, done, total) => {
+                    if let Some(task) = self
+                        .video
+                        .task
+                        .as_mut()
+                        .filter(|task| task.request == request)
+                    {
+                        task.done = done;
+                        task.total = total;
+                    }
+                }
+                WorkResult::VideoTaskFinished(request, result) => {
+                    self.accept_video_task(request, result)?;
+                }
+                WorkResult::VideoProxyReady {
+                    generation,
+                    source,
+                    proxy,
+                } => {
+                    self.accept_video_proxy(generation, source, proxy)?;
+                }
+                WorkResult::VideoThumbnail {
+                    epoch,
+                    id,
+                    image,
+                    prefetched,
+                    error,
+                } => {
+                    self.accept_video_thumbnail(epoch, id, image, prefetched, error)?;
+                }
                 WorkResult::Synced(message) => self.status = message,
                 WorkResult::SyncDone => self.syncing = false,
                 WorkResult::Failed(message) => {
@@ -2457,8 +2586,13 @@ impl App {
                     self.status = message;
                 }
             }
+            desktop_changed |= !video_only;
         }
-        self.invalidate();
+        if desktop_changed {
+            self.invalidate();
+        } else {
+            self.invalidate_video_settings();
+        }
         Ok(())
     }
     fn clear_icons(&mut self) {
@@ -2534,7 +2668,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                             c.resize(r.right.max(1) as u32, r.bottom.max(1) as u32)?;
                         }
                     }
-                    if kind == SETTINGS {
+                    if kind == BG {
+                        app.video_background_resized()?;
+                    } else if kind == SETTINGS {
                         app.build_settings()?;
                     } else if kind == MEMO {
                         app.layout_memo_controls()?;
@@ -2887,6 +3023,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                                 app.schedule_midnight();
                             }
                             REFRESH_TIMER => app.queue_refresh(),
+                            VIDEO_OCCLUSION_TIMER => app.refresh_video_pause(),
+                            VIDEO_DIAGNOSTIC_TIMER => app.video_diagnostics_tick(),
                             DESKTOP_CLEANUP_TIMER => {
                                 if !app.preview
                                     && app.takeover.as_ref().is_some_and(|lease| lease.is_active())
@@ -2939,6 +3077,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     }
                 }
                 WORK => app.receive()?,
+                VIDEO_FRAME => {
+                    if hwnd == app.controller {
+                        app.receive_video_frame(w.0 as u64)?;
+                    }
+                }
+                host::WM_WTSSESSION_CHANGE_MSG => {
+                    if hwnd == app.controller {
+                        match w.0 {
+                            host::WTS_SESSION_LOCK_EVENT => app.video.locked = true,
+                            host::WTS_SESSION_UNLOCK_EVENT => app.video.locked = false,
+                            _ => {}
+                        }
+                        app.refresh_video_pause();
+                        app.invalidate_video_settings();
+                    }
+                }
                 SHELL_CHANGED => {
                     use windows::Win32::UI::Shell::*;
                     let locked =
@@ -3035,7 +3189,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if app.window(SETTINGS).is_none() {
                     let _ = app.open_settings();
                 }
-            } else if msg != WORK && msg != WM_TIMER {
+            } else if msg != WORK && msg != WM_TIMER && msg != VIDEO_FRAME {
                 error_box(&message);
             }
             unsafe { DefWindowProcW(hwnd, msg, w, l) }

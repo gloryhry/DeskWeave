@@ -7,7 +7,7 @@ use windows::{
         UI::{
             Controls::{Dialogs::*, *},
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
-            Shell::*,
+            Shell::{Common::COMDLG_FILTERSPEC, *},
             WindowsAndMessaging::*,
         },
     },
@@ -189,6 +189,36 @@ pub fn pick_file(owner: HWND, folder: bool) -> Option<PathBuf> {
                 .SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
                 .ok()?;
         }
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let value = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as _));
+        value.map(PathBuf::from)
+    }
+}
+
+/// Select a local video with the Windows file dialog. The caller imports a copy.
+pub fn pick_video_file(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog
+            .SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+            .ok()?;
+        dialog.SetTitle(w!("选择动态壁纸视频")).ok()?;
+        dialog
+            .SetFileTypes(&[
+                COMDLG_FILTERSPEC {
+                    pszName: w!("视频文件"),
+                    pszSpec: w!("*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi"),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: w!("所有文件"),
+                    pszSpec: w!("*.*"),
+                },
+            ])
+            .ok()?;
         dialog.Show(Some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
         let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

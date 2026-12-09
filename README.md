@@ -8,7 +8,7 @@
 ![Rust · Win32 · Direct2D](https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-DEA584)
 [![AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
 
-DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸工具**。左侧用自由布局的卡片整理文件，右侧把月历、全年日历、日期备忘、待办、排班和倒计时放在随时可见的位置；背景可使用系统壁纸、本地图片或 Bing 每日图片。
+DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸工具**。左侧用自由布局的卡片整理文件，右侧把月历、全年日历、日期备忘、待办、排班和倒计时放在随时可见的位置；背景可使用系统壁纸、本地图片、Bing 每日图片、在线预设视频或本地导入视频。
 
 界面基于 Win32、Direct2D、DirectWrite 与 DirectComposition，实现浅色／深色磨砂卡片与 Fluent 设置中心。程序没有 Electron 或 WebView2 运行时依赖；SQLite 与 Visual C++ 运行库静态链接，提供 Windows x64 便携包。绘制采用事件驱动与按需刷新，具体性能和桌面兼容情况以实际测试为准。
 
@@ -90,8 +90,11 @@ DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸�
 
 ### 壁纸与统一主题
 
-- 支持系统原壁纸、本地 JPG／PNG／BMP／WebP 与 Bing 最近七日图片。
-- 支持 Fill／Fit／Center、暗化和模糊；Bing 缩略图与大图分别缓存，选中后按需下载。
+- 支持系统原壁纸、本地 JPG／PNG／BMP／WebP 与 Bing 最近七日图片；「壁纸来源」内可切换静态壁纸与动态视频视图。
+- 动态视频库内置 156 条 Apple Aerials 视频及分类预览，按需下载，提供进度与取消；支持导入本地 MP4／MOV／MKV／WebM／M4V／AVI，复制到应用视频缓存，原文件移动后仍可播放。
+- 视频静音循环，优先 D3D11VA 硬件解码，不可用时自动使用 CPU 兼容解码。支持手动暂停／继续、遮挡桌面自动暂停与锁屏暂停；视频缓存支持单条删除及清理未使用项，不自动淘汰。
+- 支持 Fill／Fit／Center、暗化和模糊；视频画面实时更新，前景磨砂卡片约每 125 ms 在 GPU 端同步底图。Bing 缩略图与大图分别缓存，选中后按需下载。
+- 正式构建内嵌 FFmpeg 8.1 LGPL 解码组件，首次使用视频时解压至数据目录；未内嵌的构建可在动态视频页下载组件。视频格式能否流畅播放仍取决于片源、显卡及系统资源。
 - 跟随系统、浅色和深色三种主题，卡片不透明度 20%–100%。桌面与备忘共享壁纸磨砂材质，设置中心使用不透明 Fluent 表面和原生文本控件。
 - 四页设置中心支持 Tab、方向键、Space／Enter 和 Esc，开关和滑块即时反馈。
 
@@ -153,13 +156,15 @@ DeskWeave 是一款 **Rust 编写的 Windows 原生桌面分区与日历壁纸�
 | 布局比例、主题、自启、日历与壁纸偏好 | `config.toml` |
 | 分区引用、排序、备忘、待办、倒计时、排班与节假日缓存 | `deskweave.db`（运行时可能有 `-wal`／`-shm`） |
 | 本地壁纸与 Bing 缓存 | `wallpapers\local`、`wallpapers\bing`、`wallpapers\bing\thumbs` |
+| 动态预设、本地视频副本与预览图 | `wallpapers\videos\presets`、`wallpapers\videos\local`、`wallpapers\videos\thumbs` |
+| 视频解码组件（首次使用时解压） | `runtime\ffmpeg-8.1-lgpl` |
 | 日志和诊断 | `deskweave.log`、`diagnostics.txt` |
 | 桌面恢复事务 | `desktop-recovery.json` |
 | 导入前的自动备份 | `backups\` |
 
 在 **设置 → 常规与备份 → 导出备份** 中选择目录，程序生成带时间戳的备份文件夹，包含 SQLite 在线备份和配置。导入时选择数据库并确认；成套备份同时恢复配置，单独数据库备份也可导入，当前数据会先保存到 `backups`。
 
-备份包含已提交的 WAL 数据，**不包含用户原文件与壁纸缓存**。跨电脑迁移时还需保留原文件和图片；运行期间直接复制单独 `.db` 文件不能代替在线备份。
+备份包含已提交的 WAL 数据，**不包含用户原文件、图片／视频壁纸缓存与解码组件**。跨电脑迁移时还需复制所需视频缓存和原文件；运行期间直接复制单独 `.db` 文件不能代替在线备份。
 
 ### 从旧版升级
 

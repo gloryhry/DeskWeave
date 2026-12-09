@@ -41,7 +41,36 @@ impl AppPaths {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(self.wallpapers.join("bing").join("thumbs"))?;
         fs::create_dir_all(self.wallpapers.join("local"))?;
+        fs::create_dir_all(self.video_presets_dir())?;
+        fs::create_dir_all(self.video_local_dir())?;
+        fs::create_dir_all(self.video_thumbs_dir())?;
+        fs::create_dir_all(self.video_optimized_dir())?;
+        fs::create_dir_all(self.runtime_dir())?;
         Ok(())
+    }
+
+    pub fn videos_dir(&self) -> PathBuf {
+        self.wallpapers.join("videos")
+    }
+
+    pub fn video_presets_dir(&self) -> PathBuf {
+        self.videos_dir().join("presets")
+    }
+
+    pub fn video_local_dir(&self) -> PathBuf {
+        self.videos_dir().join("local")
+    }
+
+    pub fn video_thumbs_dir(&self) -> PathBuf {
+        self.videos_dir().join("thumbs")
+    }
+
+    pub fn video_optimized_dir(&self) -> PathBuf {
+        self.videos_dir().join("optimized")
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.root.join("runtime")
     }
 }
 
@@ -109,10 +138,20 @@ pub fn migrate_legacy_dir(legacy_root: Option<&Path>, target_root: &Path) -> Res
         && paths.config.is_file()
     {
         let mut config = AppConfig::load(&paths)?;
+        let mut changed = false;
         if let Some(image) = &config.wallpaper.local_image
             && let Some(updated) = replace_path_prefix(image, old_root, target_root)
         {
             config.wallpaper.local_image = Some(updated);
+            changed = true;
+        }
+        if let Some(video) = &config.wallpaper.video_path
+            && let Some(updated) = replace_path_prefix(video, old_root, target_root)
+        {
+            config.wallpaper.video_path = Some(updated);
+            changed = true;
+        }
+        if changed {
             config.save(&paths)?;
         }
     }
@@ -238,6 +277,7 @@ pub enum WallpaperSource {
     System,
     Local,
     Bing,
+    Video,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,11 +289,28 @@ pub enum ScaleMode {
     Center,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQualityMode {
+    #[default]
+    EcoQuality,
+    #[serde(alias = "eco")]
+    EcoSmooth,
+    Balanced,
+    High,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WallpaperConfig {
     pub source: WallpaperSource,
     pub local_image: Option<PathBuf>,
+    pub video_path: Option<PathBuf>,
+    pub video_preset_id: Option<String>,
+    pub video_paused: bool,
+    pub video_auto_pause: bool,
+    #[serde(default)]
+    pub video_quality: VideoQualityMode,
     pub scale_mode: ScaleMode,
     pub dim: f32,
     pub blur: f32,
@@ -266,6 +323,11 @@ impl Default for WallpaperConfig {
         Self {
             source: WallpaperSource::System,
             local_image: None,
+            video_path: None,
+            video_preset_id: None,
+            video_paused: false,
+            video_auto_pause: true,
+            video_quality: VideoQualityMode::EcoQuality,
             scale_mode: ScaleMode::Fill,
             dim: 0.0,
             blur: 0.0,
@@ -668,5 +730,40 @@ mod tests {
             replace_path_prefix(Path::new(r"C:\Users\Demo\bizhi-other\test.png"), old, new)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn video_wallpaper_config_defaults_and_roundtrip() {
+        let legacy: AppConfig = toml::from_str("[wallpaper]\nsource = \"bing\"\n").unwrap();
+        assert_eq!(legacy.wallpaper.source, WallpaperSource::Bing);
+        assert_eq!(legacy.wallpaper.video_path, None);
+        assert_eq!(legacy.wallpaper.video_preset_id, None);
+        assert!(!legacy.wallpaper.video_paused);
+        assert!(legacy.wallpaper.video_auto_pause);
+        assert_eq!(legacy.wallpaper.video_quality, VideoQualityMode::EcoQuality);
+        let saved_eco: AppConfig =
+            toml::from_str("[wallpaper]\nvideo_quality = \"eco\"\n").unwrap();
+        assert_eq!(
+            saved_eco.wallpaper.video_quality,
+            VideoQualityMode::EcoSmooth
+        );
+
+        let mut config = AppConfig::default();
+        config.wallpaper.source = WallpaperSource::Video;
+        config.wallpaper.video_path = Some(PathBuf::from(r"C:\DeskWeave\wallpapers\videos\a.mov"));
+        config.wallpaper.video_preset_id = Some("tahoe-day".into());
+        config.wallpaper.video_paused = true;
+        config.wallpaper.video_auto_pause = false;
+        for mode in [
+            VideoQualityMode::EcoQuality,
+            VideoQualityMode::EcoSmooth,
+            VideoQualityMode::Balanced,
+            VideoQualityMode::High,
+        ] {
+            config.wallpaper.video_quality = mode;
+            assert!(config.validate().is_ok());
+            let roundtrip: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(roundtrip, config);
+        }
     }
 }

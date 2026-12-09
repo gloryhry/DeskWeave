@@ -14,3 +14,5 @@ rusqlite.workspace = true
 ureq.workspace = true
 lunar_rust.workspace = true
 image.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
